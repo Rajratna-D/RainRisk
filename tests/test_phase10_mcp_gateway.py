@@ -25,7 +25,8 @@ from backend.main import app, MCP_RATE_LIMIT_CACHE
 
 
 @pytest.fixture(autouse=True)
-def clean_rate_limit():
+def clean_rate_limit(monkeypatch):
+    monkeypatch.setenv("ENVIRONMENT", "test")
     MCP_RATE_LIMIT_CACHE.clear()
     yield
     MCP_RATE_LIMIT_CACHE.clear()
@@ -51,7 +52,7 @@ def test_t07_no_307_redirect_on_sse_accept():
             "type": "http",
             "method": "GET",
             "path": "/mcp",
-            "headers": [(b"accept", b"text/event-stream")],
+            "headers": [(b"host", b"localhost"), (b"accept", b"text/event-stream")],
             "client": ("127.0.0.1", 12345),
             "server": ("localhost", 80),
         }
@@ -86,7 +87,7 @@ def test_t08_post_json_rpc_initialize():
 
 
 def test_t09_post_json_rpc_tools_list():
-    """T-09: POST /mcp with tools/list discovers the 6 MahaRainRisk drought tools."""
+    """T-09: POST /mcp with tools/list discovers the 8 MahaRainRisk drought tools."""
     with TestClient(app) as client:
         # Step 1: Initialize session
         r_init = client.post(
@@ -121,15 +122,21 @@ def test_t09_post_json_rpc_tools_list():
         # Text contains tool definitions in Streamable HTTP event format
         assert "get_taluka_risk" in res.text
         assert "explain_drought_prediction" in res.text
+        assert "compare_talukas" in res.text
+        assert "list_reservoirs" in res.text
 
 
 def test_t10_options_response_max_age():
-    """T-10: OPTIONS /mcp sets Access-Control-Max-Age to 86400 (24-hour preflight cache)."""
+    """T-10: OPTIONS /mcp reflects exact allowed Origin, restricted Allow-Headers with MCP-Protocol-Version, and Max-Age: 86400."""
     with TestClient(app) as client:
-        res = client.options("/mcp")
+        res = client.options("/mcp", headers={"Origin": "https://claude.ai"})
         assert res.status_code == 204
         assert res.headers.get("access-control-max-age") == "86400"
-        assert res.headers.get("access-control-allow-origin") == "*"
+        assert res.headers.get("access-control-allow-origin") == "https://claude.ai"
+        assert res.headers.get("access-control-allow-origin") != "*"
+        allow_headers = res.headers.get("access-control-allow-headers", "")
+        assert "*" not in allow_headers
+        assert "mcp-protocol-version" in allow_headers.lower()
 
 
 def test_t11_host_allowlist_valid_host_passes():
@@ -170,18 +177,21 @@ def test_t13_rate_limit_resets_after_ttl():
 
 
 def test_t14_tools_discoverable_via_diagnostic_page():
-    """T-14: GET /mcp diagnostic page lists all 6 enterprise tools and connector guides."""
+    """T-14: GET /mcp diagnostic page lists all 8 enterprise tools, 2 resources, and connector guides."""
     with TestClient(app) as client:
         res = client.get("/mcp")
         data = res.json()
-        assert data["tools_count"] == 6
+        assert data["tools_count"] == 8
+        assert data["resources_count"] == 2
         expected_tools = [
             "get_taluka_risk",
             "explain_drought_prediction",
             "get_bilingual_advisory",
             "get_state_drought_summary",
             "get_adjacent_talukas",
-            "get_district_summary"
+            "get_district_summary",
+            "compare_talukas",
+            "list_reservoirs",
         ]
         for t in expected_tools:
             assert t in data["tools"]
@@ -211,7 +221,7 @@ def test_t16_get_with_session_id_routes_to_streamable_http():
             "type": "http",
             "method": "GET",
             "path": "/mcp",
-            "headers": [(b"accept", b"text/event-stream")],
+            "headers": [(b"host", b"localhost"), (b"accept", b"text/event-stream")],
             "client": ("127.0.0.1", 12345),
             "server": ("localhost", 80),
         }
@@ -226,6 +236,7 @@ def test_t16_get_with_session_id_routes_to_streamable_http():
             "method": "GET",
             "path": "/mcp",
             "headers": [
+                (b"host", b"localhost"),
                 (b"accept", b"text/event-stream"),
                 (b"mcp-session-id", b"test-streamable-session-12345")
             ],
@@ -313,19 +324,83 @@ def test_t18_cors_expose_headers_includes_mcp_session_id():
         assert "mcp-session-id" in expose_post
 
 
-def test_t19_localtunnel_host_allowed():
-    """T-19: Localtunnel hosts (*.loca.lt) are permitted by TransportSecuritySettings."""
+def _set_gateway_mode(monkeypatch, *, is_prod: bool, allow_dev_tunnels: bool):
+    """Helper to toggle gateway prod/tunnel flags cleanly across env vars and module constants."""
+    import backend.main as main_mod
+
+    monkeypatch.setenv("ENVIRONMENT", "production" if is_prod else "development")
+    monkeypatch.setenv("ALLOW_DEV_TUNNELS", "true" if allow_dev_tunnels else "false")
+    if hasattr(main_mod, "IS_PROD"):
+        monkeypatch.setattr(main_mod, "IS_PROD", is_prod)
+    if hasattr(main_mod, "ALLOW_DEV_TUNNELS"):
+        monkeypatch.setattr(main_mod, "ALLOW_DEV_TUNNELS", (not is_prod) and allow_dev_tunnels)
+
+
+def test_t19_localtunnel_host_allowed(monkeypatch):
+    """T-19: Localtunnel hosts (*.loca.lt) are BLOCKED in prod (even with ALLOW_DEV_TUNNELS=true) and ALLOWED only when non-prod + ALLOW_DEV_TUNNELS=true."""
+    init_payload = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "test", "version": "1.0"},
+        },
+    }
+
+    # Production MUST block even when ALLOW_DEV_TUNNELS=true
+    _set_gateway_mode(monkeypatch, is_prod=True, allow_dev_tunnels=True)
     with TestClient(app, base_url="https://quick-farm-42.loca.lt") as client:
-        res = client.get("/mcp")
-        assert res.status_code == 200
-        data = res.json()
-        assert data["status"] == "operational"
+        assert client.get("/mcp").status_code in (421, 403)
+        assert client.post("/mcp", json=init_payload).status_code in (421, 403)
+
+    # Non-production WITHOUT ALLOW_DEV_TUNNELS must also block
+    _set_gateway_mode(monkeypatch, is_prod=False, allow_dev_tunnels=False)
+    with TestClient(app, base_url="https://quick-farm-42.loca.lt") as client:
+        assert client.get("/mcp").status_code in (421, 403)
+        assert client.post("/mcp", json=init_payload).status_code in (421, 403)
+
+    # Non-production WITH ALLOW_DEV_TUNNELS=true allows GET and POST
+    _set_gateway_mode(monkeypatch, is_prod=False, allow_dev_tunnels=True)
+    with TestClient(app, base_url="https://quick-farm-42.loca.lt") as client:
+        res_get = client.get("/mcp")
+        assert res_get.status_code == 200
+        assert res_get.json()["status"] == "operational"
+        res_post = client.post("/mcp", json=init_payload)
+        assert res_post.status_code == 200
 
 
-def test_t20_byte_safe_cloudflare_tunnel_host_allowed():
-    """T-20: Cloudflare quick tunnel hosts (*.trycloudflare.com) are permitted by TransportSecuritySettings."""
+def test_t20_byte_safe_cloudflare_tunnel_host_allowed(monkeypatch):
+    """T-20: Cloudflare quick tunnel hosts (*.trycloudflare.com) are BLOCKED in prod and ALLOWED only when non-prod + ALLOW_DEV_TUNNELS=true."""
+    init_payload = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "test", "version": "1.0"},
+        },
+    }
+
+    # Production MUST block even when ALLOW_DEV_TUNNELS=true
+    _set_gateway_mode(monkeypatch, is_prod=True, allow_dev_tunnels=True)
     with TestClient(app, base_url="https://subdomain.trycloudflare.com") as client:
-        res = client.get("/mcp")
-        assert res.status_code == 200
-        data = res.json()
-        assert data["status"] == "operational"
+        assert client.get("/mcp").status_code in (421, 403)
+        assert client.post("/mcp", json=init_payload).status_code in (421, 403)
+
+    # Non-production WITHOUT ALLOW_DEV_TUNNELS must also block
+    _set_gateway_mode(monkeypatch, is_prod=False, allow_dev_tunnels=False)
+    with TestClient(app, base_url="https://subdomain.trycloudflare.com") as client:
+        assert client.get("/mcp").status_code in (421, 403)
+        assert client.post("/mcp", json=init_payload).status_code in (421, 403)
+
+    # Non-production WITH ALLOW_DEV_TUNNELS=true allows GET and POST
+    _set_gateway_mode(monkeypatch, is_prod=False, allow_dev_tunnels=True)
+    with TestClient(app, base_url="https://subdomain.trycloudflare.com") as client:
+        res_get = client.get("/mcp")
+        assert res_get.status_code == 200
+        assert res_get.json()["status"] == "operational"
+        res_post = client.post("/mcp", json=init_payload)
+        assert res_post.status_code == 200

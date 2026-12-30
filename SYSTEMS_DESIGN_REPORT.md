@@ -16,7 +16,7 @@ MahaRainRisk is an end-to-end drought intelligence and agronomic decision-suppor
 2. **Mode 2 — 30-Day Early Warning Forecast:** Predict `t + 1 month` risk (`drought_risk_lead_1`) using 31 features (current telemetry, 1-month rate-of-change velocity deltas, sinusoidal monsoon phase encodings, and geographic/soil encodings), paired with 7-day daily and 30-day weekly operational weather outlooks.
 3. **Explainable AI (TreeSHAP):** Compute per-taluka local SHAP attributions across all 19 Mode 1 features, surfacing the top 3 risk escalators, top 1 mitigating buffer, relative impact percentages, and bilingual farmer narratives.
 4. **University-Anchored Bilingual Advisory & Neural TTS:** Route taluka risk tiers through a deterministic 36-district → 4-SAU (`VNMKV Parbhani`, `MPKV Rahuri`, `PDKV Akola`, `BSKKV Dapoli`) `5 × 4` advisory matrix and synthesize MP3 broadcasts in Marathi and English.
-5. **Dual-Transport AI Agent Gateway (MCP):** Expose 6 structured intelligence tools over local `stdio` and remote `Streamable HTTP` + `SSE` transports at `/mcp`.
+5. **Dual-Transport AI Agent Gateway (MCP `mcp==2.3.0`):** Expose **8 read-only intelligence tools + 2 static resources** over OS-isolated local `stdio` and remote `Streamable HTTP` (canonical) + legacy `SSE` transports at `/mcp`.
 6. **Zero-Build Geospatial Web Dashboard:** Deliver an interactive Leaflet + frosted-glass dashboard supporting English/Marathi UI switching, Devanagari numeral rendering, GPS taluka snapping, adjacent-taluka spatial corridor inspection, and offline `localStorage` caching.
 
 ### 1.2 Non-Functional & Architectural Constraints
@@ -43,19 +43,20 @@ flowchart TB
     end
 
     subgraph Edge["FastAPI Application (backend/main.py v2.0.0)"]
-        MW["Middleware Stack<br/>CORSMiddleware • GZipMiddleware(1000) • security_and_timing_middleware"]
+        MCPGW["Outer ASGI MCP Gateway (/mcp, /mcp/*)<br/>Host Guard (421) • Exact-Origin CORS • Right-to-Left XFF • 60 req/min"]
+        MW["REST Middleware Stack<br/>CORSMiddleware • GZipMiddleware(1000) • security_and_timing_middleware"]
         REST["REST Router (/api/*, /api/v1/*)"]
-        MCPGW["Universal MCP Gateway (/mcp, /mcp/sse, /mcp/messages)"]
     end
 
     subgraph Core["Service, Cache & Intelligence Layer"]
-        SVC["BackendService (backend/services.py)<br/>GeoJSON • Overview • 1h Forecast Cache"]
+        SVC["BackendService (backend/services.py)<br/>Single master_df • Singleflight XAI Cache • 1h Forecast Cache"]
+        LOC["Location Resolver (backend/location_resolver.py)<br/>LGD-Verified Taluka & 36-District Aliases • NFC • Fuzzy"]
         CACHE["MultiTierCacheManager (backend/cache.py)<br/>TTLCache(maxsize=500, ttl=21600, Zero-Pickle)"]
-        ML["MahaRainRiskInference (ml/predict.py)<br/>Mode 1 RF (19f) • Mode 2 RF (31f) • SHA-256"]
-        XAI["MahaRainRiskXAI (ml/xai_engine.py)<br/>Pre-compiled TreeSHAP Explainer"]
+        ML["MahaRainRiskInference (ml/predict.py)<br/>Shared panel_df • Mode 1 RF (19f) • Mode 2 RF (31f) • Chunked SHA-256"]
+        XAI["MahaRainRiskXAI (ml/xai_engine.py)<br/>Shared diag_model • Thread-Safe TreeSHAP Explainer"]
         ADV["Advisory Engine (ml/advisory_engine.py)<br/>36 Districts → 4 SAUs • 5×4 Matrix"]
         TTS["TTSService (backend/tts_service.py)<br/>edge-tts → gTTS • Atomic MP3 Cache"]
-        MCP["FastMCP Server (backend/mcp_server.py)<br/>6 Tools • 39 Taluka Aliases"]
+        MCP["MCP 2.3.0 Server (backend/mcp_server.py)<br/>8 Tools + 2 Resources • LGD-Verified Location Resolver"]
     end
 
     subgraph Data["Persistence & Model Artifacts"]
@@ -314,16 +315,25 @@ Requests pass through `CORSMiddleware` (explicit origins + regex for `*.pages.de
 | `GET /` | `FileResponse` (`frontend/index.html`) | `Cache-Control: no-cache, no-store, must-revalidate`. |
 
 ### 6.2 Universal Dual-Transport MCP Gateway (`backend/mcp_server.py` & `backend/main.py`)
-- **Dual-Mode Execution:** Standalone CLI (`--transport stdio` or `--transport sse` on port `8001`) + FastAPI `/mcp` ASGI router (`ASGIAppResponse` avoids 307 redirects, rewrites tunnel `Host` headers `*.loca.lt`, `*.trycloudflare.com`, `*.ngrok-free.app` to `localhost`, and enforces `TransportSecuritySettings` DNS-rebinding protection).
-- **Routing Decision Tree:** `OPTIONS` → `204`; `"messages"` in path → SSE `/messages/`; `Mcp-Session-Id` header → Streamable HTTP `/`; `GET` with `Accept: text/event-stream` or `/mcp/sse` → SSE `/sse`; plain `GET /mcp` → JSON diagnostics; `POST /mcp` → Streamable HTTP `/`.
-- **6 Exposed Tools (`0` Resources, `0` Prompts):**
-  1. `get_taluka_risk(taluka, year=None, month=None)`
-  2. `explain_drought_prediction(taluka, as_of_date=None)`
+- **Single-Instance & Memory Hygiene (`mcp==2.3.0`):** `BackendDataService` loads `master_panel.parquet` once and passes `panel_df=self.master_df` into `MahaRainRiskInference`, shares `diag_model`/`diag_artifact` with `get_xai_engine()`, discards raw GeoJSON after building `_annotated_geojson`, and keeps GeoJSON lazy when `MCP_STDIO_MODE=1`. Measured warm FastAPI + TreeSHAP RSS is **`369.14 MB`** (`~142.86 MB` headroom under Render's `512 MB` free tier).
+- **OS-Level `stdio` Isolation:** In `--transport stdio` mode (before heavy imports), `os.dup(1)` captures the JSON-RPC fd and `os.dup2(2, 1)` redirects stdout → stderr, passing an `anyio.wrap_file(...)` UTF-8 stream to `stdio_server(stdout=...)` so neither Python `print()` nor native C/OpenMP output can corrupt JSON-RPC framing.
+- **Outer ASGI Policy Gateway (`MCPGatewayMiddleware`):** Registered outermost in `app.user_middleware` (index `0`), completely bypassing `BaseHTTPMiddleware` (`240/min` limiter), `CORSMiddleware`, and `GZipMiddleware` for `/mcp` and `/mcp/*`.
+  1. **Fail-Closed Host Guard FIRST:** `IS_PROD` defaults to `True` when `ENVIRONMENT` is unset; `ALLOW_DEV_TUNNELS` is `True` only when `not IS_PROD` and explicitly enabled. Rejects disallowed hosts (including `testserver` and tunnels in production) with `421 Misdirected Request` before `OPTIONS` preflight, rate limiting, and `GET /mcp` diagnostics.
+  2. **Dedicated Exact-Origin CORS:** Reflects only exact allowed origins (`https://claude.ai`, `https://chatgpt.com`, `https://gemini.google.com`, `https://rainrisk-vcra.onrender.com`, `MCP_ALLOWED_ORIGINS`, plus `http://localhost|127.0.0.1[:port]` outside prod) with `Vary: Origin`, `MCP-Protocol-Version` in `Allow-Headers`, `Mcp-Session-Id` exposed, and `Max-Age: 86400`. Never emits `*` or `*.pages.dev`/`*.vercel.app` wildcards.
+  3. **Right-to-Left Trusted-Proxy Limiter:** `get_client_ip()` parses `TRUSTED_PROXY_IPS` CIDRs (keeping `"testclient"` only outside prod) and peels trusted hops from the right of `X-Forwarded-For` (honoring optional `TRUSTED_PROXY_HOPS`). `MCP_RATE_LIMIT_CACHE` + `threading.RLock()` enforces `60 req/min`.
+  4. **Lifespan-Only Init & Dual-Accept Routing:** `streamable_http_app` (`max_request_body_size=1MB`, `session_idle_timeout=300`, `max_sessions=50`) and `sse_app` (`max_request_body_size=1MB`) initialize once in `lifespan` without bare `except TypeError:` fallbacks. Dual-accept `GET /mcp` (`Accept: application/json, text/event-stream`, no session ID) no longer falls into legacy SSE.
+- **LGD-Verified Location Resolver (`backend/location_resolver.py`):** Separates `TALUKA_ALIASES` and `DISTRICT_ALIASES` (all 36 districts EN/MR/historic, fixing `Buldhana`, `Ahilyanagar`/`Ahmednagar` → `Nagar`, `Aurangabad` vs `Chhatrapati Sambhajinagar`, `Osmanabad` vs `Dharashiv`, `North Solapur`/`South Solapur`, `Nagpur Rural`) with NFC normalization, `TALUKA_QUERY_PATTERN`, and `difflib.SequenceMatcher` fuzzy suggestions.
+- **Middleware Audit & Sanitization (`AuditAndSanitizeMiddleware`):** Intercepts `tools/call` via `MCPServer(..., middleware=[...])`, sanitizing Pydantic `ValidationError` and domain/internal errors into MCP-native `CallToolResult(is_error=True, ...)` JSON payloads (zero raw `str(e)` leakage) and emitting structured JSON audit lines to `stderr`. Uses double-checked `LazyServiceManager` (`threading.Lock`) and per-loop `anyio.CapacityLimiter` (`MCP_MAX_CONCURRENCY`, default `2`; `1` for XAI).
+- **8 Read-Only Tools (`ToolAnnotations(read_only_hint=True)`) + 2 Static Resources:**
+  1. `get_taluka_risk(taluka, year=None, month=None)` (exact historical telemetry, real `drought_probability` & `trend`, `is_latest_calibrated`)
+  2. `explain_drought_prediction(taluka, as_of_date=None)` (singleflight memoized TreeSHAP `TTLCache(512, 21600)`, `meta.cache`, `MAX_UNCACHED_XAI_PER_MIN` cap)
   3. `get_bilingual_advisory(taluka, language="both")`
   4. `get_state_drought_summary()`
   5. `get_adjacent_talukas(taluka, max_neighbors=6)`
   6. `get_district_summary(district)`
-  All tools use `LazyServiceManager`, Pydantic `AliasChoices` for flexible agent arguments, and `CANONICAL_TALUKA_ALIASES` (39 aliases, e.g., `aurangabad → Chhatrapati Sambhajinagar`, `pune → Haveli`).
+  7. `compare_talukas(taluka_a, taluka_b)` (trimmed head-to-head, no `chart_history`)
+  8. `list_reservoirs(district=None)` (sorted latest dam snapshot)
+  - **Resources:** `maharainrisk://talukas` (194-taluka LGD directory), `maharainrisk://status` (verified SHA-256 hashes, dataset coverage, `source_mode`).
 
 ### 6.3 Neural TTS Service (`backend/tts_service.py`)
 `TTSService` builds a bilingual broadcast script from `meta`, `university_anchor`, and `prescriptive_actions` (`_build_script`), synthesizes audio via `edge_tts.Communicate(..., rate="-4%")` (`mr-IN-ManoharNeural` / `en-IN-PrabhatNeural`) with `gTTS` fallback (`asyncio.to_thread`), and caches MP3s in `frontend/assets/audio/cache/{taluka}_{lang}_{cat}.mp3` using `os.path.commonpath()` traversal protection, `asyncio.Lock` + `_in_flight` task deduplication, and atomic writes (`{filepath}.{pid}_{task_id}.tmp` → `getsize > 1000` → `os.replace`).
@@ -367,7 +377,7 @@ A **zero-build, zero-bundler** Vanilla JS + CSS Glassmorphism SPA (`frontend/ind
   - `test_phase4_caching.py`: `< 2ms` hit latency, `deepcopy` anti-mutation, `ZeroPickleViolationError`, 10-thread concurrency, 194-taluka pre-warming.
   - `test_phase5_render_production.py`: `render.yaml`, `Dockerfile` (`USER appuser`, `HEALTHCHECK`), `< 15ms` `/health`.
   - `test_phase6_xai_explainer.py`: 19-feature TreeSHAP (`98%–102%` impact sum), `ML-05` polarity, `< 10ms` cached `/explain`.
-  - `test_phase7_mcp_server.py` & `test_phase10_mcp_gateway.py`: 6 `FastMCP` tools, 39 aliases, `/mcp` SSE & Streamable HTTP (`T-06`–`T-20`), `Mcp-Session-Id` header exposure.
+  - `test_phase7_mcp_server.py`, `test_phase10_mcp_gateway.py` & `test_mcp_security_and_hardening.py`: 8 read-only `mcp==2.3.0` tools + 2 static resources, LGD-verified alias separation & NFC fuzzy matching, outer ASGI Host guard (`421` in prod incl. tunnels), exact-origin CORS (no `*`/wildcards), right-to-left XFF spoofing defense, protocol-level error sanitization, historical `2023-08` telemetry parity, singleflight TreeSHAP cache + uncached compute cap, REST 500 sanitization, OS-isolated `stdio` pure JSON-RPC smoke, and dual-accept `GET /mcp` routing (**118/118 passing** across Suites 1 & 2).
   - `test_phase8_frontend_integration.py` & `tests/verify_i18n.js`: GeoJSON `<= 450 KB`, DOM hooks, Haversine GPS, Node `vm` Devanagari/ASCII numeral test.
   - `test_phase9_load_and_production.py` & `tests/load_test.js`: `ThreadPoolExecutor` concurrency (`50` VUs on `/risk`) and `k6` (`p(95) < 200ms`, `rate < 0.01`).
 
