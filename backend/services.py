@@ -10,12 +10,18 @@ import sys
 import json
 import time
 import copy
+import logging
+import threading
+import unicodedata
 from datetime import datetime, date, timedelta
-from collections import defaultdict
+from collections import defaultdict, deque
 from typing import Dict, Any, List, Optional, Tuple, Union
+import cachetools
 import pandas as pd
 import numpy as np
 import httpx
+
+logger = logging.getLogger("maharainrisk.services")
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BASE_DIR not in sys.path:
@@ -25,12 +31,24 @@ PROCESSED_DIR = os.path.join(BASE_DIR, "data", "processed")
 INTERIM_DIR = os.path.join(BASE_DIR, "data", "interim")
 GEO_DIR = os.path.join(BASE_DIR, "data", "geo")
 
-from ml.predict import MahaRainRiskInference
+from ml.predict import MahaRainRiskInference, UnsupportedPeriodError, get_model_hashes
+from backend.location_resolver import (
+    InvalidLocationQueryError,
+    LocationNotFoundError,
+    resolve_taluka_from_index,
+    resolve_district_from_df,
+)
 from backend.cache import (
     cache_manager,
     risk_key,
     normalize_as_of_date
 )
+
+
+class RateLimitExceededError(Exception):
+    """Raised when uncached TreeSHAP explainability compute exceeds its per-minute budget."""
+
+    error_code = "RATE_LIMITED"
 
 # Risk Color Palette & Labels
 RISK_COLORS = {
@@ -59,21 +77,27 @@ RISK_LABELS_MR = {
 
 class BackendDataService:
     def __init__(self):
-        print("[*] Initializing MahaRainRisk High-Performance Backend Service...")
-        self.inference_engine = MahaRainRiskInference()
-
-        # Initialize TreeSHAP explainer once into memory for Phase 6 feature attribution
-        try:
-            import shap
-            self.explainer = shap.TreeExplainer(self.inference_engine.diag_model)
-            print("[OK] TreeSHAP Explainer pre-initialized in memory.")
-        except Exception as e:
-            print(f"[!] TreeSHAP Explainer initialization fallback: {e}")
-            self.explainer = None
+        logger.info("[*] Initializing MahaRainRisk High-Performance Backend Service...")
 
         self._districts_cache = None
         self._overview_cache = None
         self._forecast_cache: Dict[int, Tuple[float, Dict[str, Any]]] = {}
+
+        # Bounded TreeSHAP explanation cache with per-key singleflight & uncached limiter
+        self._xai_cache: cachetools.TTLCache = cachetools.TTLCache(maxsize=512, ttl=21600)
+        self._xai_cache_lock = threading.RLock()
+        self._xai_inflight_locks: Dict[Tuple[int, str, str], threading.Lock] = {}
+        self._xai_inflight_refs: Dict[Tuple[int, str, str], int] = {}
+        self._xai_miss_timestamps: deque = deque()
+        self._xai_limiter_lock = threading.Lock()
+        self._geojson_lock = threading.Lock()
+
+        # Load master panel ONCE and share it with the ML inference engine
+        panel_path = os.path.join(PROCESSED_DIR, "master_panel.parquet")
+        self.master_df = pd.read_parquet(panel_path)
+        self.master_df = self.master_df.sort_values(["taluka_lgd_code", "year", "month"]).reset_index(drop=True)
+
+        self.inference_engine = MahaRainRiskInference(panel_df=self.master_df)
 
         # Load pre-computed daily forecasts master snapshot if present
         self._daily_forecasts_doc = None
@@ -86,19 +110,12 @@ class BackendDataService:
                 with open(daily_json_path, "r", encoding="utf-8") as f:
                     self._daily_forecasts_doc = json.load(f)
                     self._daily_forecasts_map = self._daily_forecasts_doc.get("forecasts", {})
-                print(f"[OK] Loaded pre-computed daily forecast master document ({len(self._daily_forecasts_map)} keys).")
+                logger.info(
+                    "[OK] Loaded pre-computed daily forecast master document (%d keys).",
+                    len(self._daily_forecasts_map),
+                )
             except Exception as e:
-                print(f"[!] Daily forecast snapshot load error: {e}")
-
-        # Load master panel
-        panel_path = os.path.join(PROCESSED_DIR, "master_panel.parquet")
-        self.master_df = pd.read_parquet(panel_path)
-        self.master_df = self.master_df.sort_values(["taluka_lgd_code", "year", "month"]).reset_index(drop=True)
-
-        # Load GeoJSON template
-        geojson_path = os.path.join(GEO_DIR, "maharashtra_talukas.geojson")
-        with open(geojson_path, "r", encoding="utf-8") as f:
-            self.geojson_data = json.load(f)
+                logger.warning("[!] Daily forecast snapshot load error: %s", e)
 
         # Load spatial adjacency graph
         adj_path = os.path.join(GEO_DIR, "taluka_adjacency.json")
@@ -108,10 +125,18 @@ class BackendDataService:
         else:
             self.adjacency_data = {}
 
-        # Pre-compute latest month per taluka (2024-08 or 2026-10)
-        self.latest_df = self.master_df.groupby("taluka_lgd_code").last().reset_index()
+        # Pre-compute latest row per taluka (using tail(1) after deterministic sort so columns never mix)
+        self.latest_df = self.master_df.groupby("taluka_lgd_code", sort=False).tail(1).reset_index(drop=True)
+        if not self.latest_df.empty:
+            self.latest_year = int(self.latest_df["year"].max())
+            latest_for_year = self.latest_df[self.latest_df["year"] == self.latest_year]
+            self.latest_month = int(latest_for_year["month"].max())
+        else:
+            self.latest_year = date.today().year
+            self.latest_month = date.today().month
+        self.latest_period = f"{self.latest_year}-{self.latest_month:02d}"
 
-        # Build fast O(1) indexed lookup tables for latest_df
+        # Build fast O(1) indexed lookup tables for latest_df (NFC-normalized Marathi keys)
         self._latest_by_code: Dict[int, pd.Series] = {}
         self._latest_by_name: Dict[str, pd.Series] = {}
         self._latest_by_name_mr: Dict[str, pd.Series] = {}
@@ -119,20 +144,28 @@ class BackendDataService:
         for _, row in self.latest_df.iterrows():
             code = int(row["taluka_lgd_code"])
             self._latest_by_code[code] = row
-            t_name = str(row["taluka_name"]).strip().lower()
+            t_name = unicodedata.normalize("NFC", str(row["taluka_name"]).strip()).lower()
             self._latest_by_name[t_name] = row
             if "taluka_name_mr" in row and pd.notna(row["taluka_name_mr"]):
-                t_mr = str(row["taluka_name_mr"]).strip()
+                t_mr = unicodedata.normalize("NFC", str(row["taluka_name_mr"]).strip())
                 if t_mr:
                     self._latest_by_name_mr[t_mr] = row
 
-        # Pre-build annotated GeoJSON for ultra-fast instant map delivery
-        self._annotated_geojson = self._build_annotated_geojson()
+        # Build annotated GeoJSON lazily in stdio mode; otherwise build once and discard raw template
+        self._geojson_path = os.path.join(GEO_DIR, "maharashtra_talukas.geojson")
+        self._annotated_geojson: Optional[Dict[str, Any]] = None
+        if os.getenv("MCP_STDIO_MODE") != "1":
+            self._annotated_geojson = self._build_annotated_geojson()
 
-        # Load Reservoirs
+        # Load Reservoirs and sort chronologically
         res_path = os.path.join(INTERIM_DIR, "reservoirs.parquet")
         if os.path.exists(res_path):
             self.reservoirs_df = pd.read_parquet(res_path)
+            if not self.reservoirs_df.empty:
+                if "date" in self.reservoirs_df.columns:
+                    self.reservoirs_df = self.reservoirs_df.sort_values("date").reset_index(drop=True)
+                elif {"year", "month"}.issubset(self.reservoirs_df.columns):
+                    self.reservoirs_df = self.reservoirs_df.sort_values(["year", "month"]).reset_index(drop=True)
         else:
             self.reservoirs_df = pd.DataFrame()
 
@@ -190,10 +223,14 @@ class BackendDataService:
                     "monsoon_rainfall_mm": round(float(r["imd_monthly_rainfall_mm"]), 1)
                 })
 
-        print(f"[OK] Backend Data Service initialized with {len(self.latest_df)} talukas & pre-cached IMD chart tables.")
+        logger.info(
+            "[OK] Backend Data Service initialized with %d talukas (latest_period=%s) & pre-cached IMD chart tables.",
+            len(self.latest_df),
+            self.latest_period,
+        )
 
     def _build_annotated_geojson(self) -> Dict[str, Any]:
-        """Pre-colors GeoJSON features with their current risk status."""
+        """Loads GeoJSON locally, pre-colors features with current risk status, and discards raw template."""
         risk_lookup = {}
         for _, row in self.latest_df.iterrows():
             cat = int(row.get("drought_risk_category", 0))
@@ -206,7 +243,9 @@ class BackendDataService:
                 "soil_moisture_index": round(float(row.get("soil_moisture_index", 50.0)), 1)
             }
 
-        annotated = json.loads(json.dumps(self.geojson_data))
+        with open(self._geojson_path, "r", encoding="utf-8") as f:
+            annotated = json.load(f)
+
         for feat in annotated.get("features", []):
             props = feat.get("properties", {})
             code = int(props.get("taluka_lgd_code", 0))
@@ -243,33 +282,72 @@ class BackendDataService:
         return sorted(talukas, key=lambda x: x["taluka_name"])
 
     def get_annotated_geojson(self) -> Dict[str, Any]:
-        """Returns pre-annotated GeoJSON with risk colors for Leaflet."""
+        """Returns pre-annotated GeoJSON with risk colors for Leaflet (lazy-loads in stdio mode)."""
+        if self._annotated_geojson is None:
+            with self._geojson_lock:
+                if self._annotated_geojson is None:
+                    self._annotated_geojson = self._build_annotated_geojson()
         return self._annotated_geojson
 
-    def get_taluka_detail(self, query: str) -> Dict[str, Any]:
-        """Runs live analysis and formats the 4 simple farmer cards."""
-        res = self.inference_engine.analyze_taluka(query)
-        meta = res["meta"]
-        t_name = meta["taluka"]
-        d_name = meta["district"]
+    def get_taluka_detail(
+        self,
+        query: str,
+        year: Optional[int] = None,
+        month: Optional[int] = None,
+        allow_fallback: bool = True,
+    ) -> Dict[str, Any]:
+        """Runs live or exact historical analysis and formats the 4 simple farmer cards."""
+        if (year is None) != (month is None):
+            raise InvalidLocationQueryError(
+                "Both 'year' and 'month' must be provided together, or both omitted."
+            )
 
-        # Fast O(1) indexed lookup from pre-cached latest_df
-        row = self._latest_by_name.get(t_name.lower())
-        if row is None:
-            # Fallback to linear lookup if non-standard alias
-            row_match = self.latest_df[self.latest_df["taluka_name"].str.lower() == t_name.lower()]
-            row = row_match.iloc[0] if not row_match.empty else self.latest_df.iloc[0]
+        if year is not None and month is not None:
+            if not (1 <= int(month) <= 12):
+                raise InvalidLocationQueryError("Month must be between 1 and 12.")
 
+        latest_row = self.resolve_taluka_row(query)
+        t_code = int(latest_row["taluka_lgd_code"])
+        t_name = str(latest_row["taluka_name"])
+        d_name = str(latest_row["district_name"])
+
+        if year is not None and month is not None:
+            y_int = int(year)
+            m_int = int(month)
+            hist_match = self.master_df[
+                (self.master_df["taluka_lgd_code"] == t_code)
+                & (self.master_df["year"] == y_int)
+                & (self.master_df["month"] == m_int)
+            ]
+            if hist_match.empty:
+                raise UnsupportedPeriodError(
+                    f"Unsupported period {y_int}-{m_int:02d} for taluka '{t_name}'."
+                )
+            row = hist_match.iloc[0]
+            res = self.inference_engine.analyze_taluka(
+                t_name, year=y_int, month=m_int, allow_fallback=False
+            )
+        else:
+            row = latest_row
+            res = self.inference_engine.analyze_taluka(t_name, allow_fallback=allow_fallback)
+
+        meta = dict(res["meta"])
         meta["taluka_mr"] = str(row.get("taluka_name_mr", ""))
         meta["district_mr"] = str(row.get("district_name_mr", ""))
+        meta["taluka_lgd_code"] = t_code
 
-        # 1. Card 1: Rain Deficit
+        # 1. Card 1: Rain Deficit (always computed from the selected row's own month!)
         spi3 = float(row.get("spi_3", 0.0))
+        row_year = int(row.get("year", self.latest_year))
+        row_month = int(row.get("month", self.latest_month))
+        meta["spi_3"] = round(spi3, 2)
+        meta["data_as_of"] = f"{row_year}-{row_month:02d}"
+        meta["is_latest_calibrated"] = (row_year, row_month) == (self.latest_year, self.latest_month)
+
         rain_sum = float(row.get("rain_roll_3", 100.0))
         annual_normal = float(row.get("normal_annual_rainfall_mm", 750.0))
         # Account for Maharashtra's monsoonal concentration (~85% in June-October)
-        m_curr = int(row.get("month", 8))
-        if 6 <= m_curr <= 10:
+        if 6 <= row_month <= 10:
             normal_rain = annual_normal * 0.85 * (3.0 / 4.0)
         else:
             normal_rain = annual_normal * 0.15 * (3.0 / 8.0)
@@ -374,7 +452,6 @@ class BackendDataService:
         }
 
         # Retrieve Pre-Cached 10-Year Monsoon Bar Chart Data (Instant O(1) Memory Retrieval)
-        t_code = int(row["taluka_lgd_code"])
         chart_data = self._imd_chart_cache.get(t_code, [])
 
         return {
@@ -404,14 +481,18 @@ class BackendDataService:
             "extreme_count": int(cat_counts.get(4, 0))
         }
 
-        # 2. State Averages (Season-adjusted 3-month climatological normal - BUG-09)
+        # 2. State Averages (Season-adjusted 3-month climatological normal per taluka's own month)
         rain_sum = self.latest_df["rain_roll_3"].fillna(100.0)
         annual_normal = self.latest_df["normal_annual_rainfall_mm"].fillna(750.0)
-        curr_month = int(self.latest_df["month"].iloc[0]) if "month" in self.latest_df.columns and not self.latest_df.empty else 8
-        if 6 <= curr_month <= 10:
-            norm_rain = annual_normal * 0.85 * (3.0 / 4.0)
+        if "month" in self.latest_df.columns and not self.latest_df.empty:
+            months = self.latest_df["month"].fillna(8).astype(int)
         else:
-            norm_rain = annual_normal * 0.15 * (3.0 / 8.0)
+            months = pd.Series(8, index=self.latest_df.index)
+        norm_rain = np.where(
+            (months >= 6) & (months <= 10),
+            annual_normal * 0.85 * (3.0 / 4.0),
+            annual_normal * 0.15 * (3.0 / 8.0),
+        )
         deficit_series = ((rain_sum - norm_rain) / (norm_rain + 1e-5)) * 100.0
         avg_deficit = round(float(deficit_series.mean()), 1)
         avg_smi = round(float(self.latest_df["soil_moisture_index"].mean()), 1)
@@ -505,24 +586,42 @@ class BackendDataService:
             }
         }
 
-    def get_reservoirs_list(self) -> List[Dict[str, Any]]:
-        """Returns live status of all 12 major Maharashtra dams."""
+    def get_reservoirs_list(self, district: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Returns latest sorted status of Maharashtra's major dams (optionally filtered by district)."""
         if self.reservoirs_df.empty:
             return []
-        
-        # Deduplicate to latest entry per dam
-        latest_res = self.reservoirs_df.groupby("dam_name").last().reset_index()
+
+        df = self.reservoirs_df
+        if "date" in df.columns:
+            df = df.sort_values("date")
+        elif {"year", "month"}.issubset(df.columns):
+            df = df.sort_values(["year", "month"])
+
+        # Deduplicate to chronologically latest entry per dam (tail(1) prevents NaN mixing across rows)
+        latest_res = df.groupby("dam_name", sort=False).tail(1).reset_index(drop=True)
+
+        if district is not None and str(district).strip():
+            # Validate & resolve district name using single source of truth
+            d_matches = resolve_district_from_df(str(district), self.latest_df)
+            canonical_district = str(d_matches.iloc[0]["district_name"]).strip().lower()
+            latest_res = latest_res[
+                latest_res["district"].astype(str).str.strip().str.lower() == canonical_district
+            ]
+
         results = []
         for _, row in latest_res.iterrows():
-            results.append({
-                "dam_name": row.get("dam_name", ""),
-                "dam_name_mr": row.get("dam_name_mr", ""),
-                "district": row.get("district", ""),
-                "river": row.get("river", ""),
+            item: Dict[str, Any] = {
+                "dam_name": str(row.get("dam_name", "")),
+                "dam_name_mr": str(row.get("dam_name_mr", "")),
+                "district": str(row.get("district", "")),
+                "river": str(row.get("river", "")),
                 "storage_pct": round(float(row.get("storage_percentage", 75.0)), 1),
                 "live_capacity_tmc": round(float(row.get("live_capacity_tmc", 50.0)), 1),
-                "is_critical": bool(row.get("is_critical", False))
-            })
+                "is_critical": bool(row.get("is_critical", False)),
+            }
+            if "date" in row and pd.notna(row["date"]):
+                item["date"] = str(row["date"])
+            results.append(item)
         return sorted(results, key=lambda x: x["storage_pct"], reverse=True)
 
     # -------------------------------------------------------------------------
@@ -530,24 +629,13 @@ class BackendDataService:
     # -------------------------------------------------------------------------
 
     def resolve_taluka_row(self, query: str) -> pd.Series:
-        """Fast O(1) resolution of a taluka from LGD code, English name, or Marathi name."""
-        clean_q = query.strip().strip("/")
-        if clean_q.isdigit():
-            code = int(clean_q)
-            if code in self._latest_by_code:
-                return self._latest_by_code[code]
-        q_lower = clean_q.lower()
-        if q_lower in self._latest_by_name:
-            return self._latest_by_name[q_lower]
-        if clean_q in self._latest_by_name_mr:
-            return self._latest_by_name_mr[clean_q]
-        for name, row in self._latest_by_name.items():
-            if q_lower in name:
-                return row
-        for name_mr, row in self._latest_by_name_mr.items():
-            if clean_q in name_mr:
-                return row
-        raise ValueError(f"Taluka '{query}' not found in Maharashtra 194 monitored talukas.")
+        """Resolves a taluka via backend.location_resolver (LGD code, alias, EN, MR, NFC, fuzzy errors)."""
+        return resolve_taluka_from_index(
+            query,
+            self._latest_by_code,
+            self._latest_by_name,
+            self._latest_by_name_mr,
+        )
 
     def resolve_taluka_code(self, query: str) -> int:
         """Resolves official integer LGD code from query."""
@@ -562,31 +650,143 @@ class BackendDataService:
         code = self.resolve_taluka_code(query)
         return cache_manager.get_taluka_risk_multitier(code, as_of_date)
 
-    def explain_taluka_v1(self, query: str, as_of_date: Optional[str] = None) -> Dict[str, Any]:
+    def explain_taluka_with_meta(
+        self, query: str, as_of_date: Optional[str] = None
+    ) -> Tuple[Dict[str, Any], str]:
         """
         Computes or retrieves cached local TreeSHAP attribution and vernacular farmer explanations.
-        Protected by Tier 2 TTLCache and double-checked locking.
+        Uses bounded TTLCache(maxsize=512, ttl=21600), per-key singleflight locking,
+        and a global uncached compute budget (MAX_UNCACHED_XAI_PER_MIN, default 20/min)
+        that always serves cached hits.
+
+        Returns (payload, cache_status) where cache_status is 'hit' or 'miss'.
         """
         row = self.resolve_taluka_row(query)
         code = int(row["taluka_lgd_code"])
-        from backend.cache import explain_key, normalize_as_of_date
         d_str = normalize_as_of_date(as_of_date)
-        key = explain_key(code, d_str)
 
-        def _compute():
-            from ml.xai_engine import get_xai_engine
-            xai = get_xai_engine()
-            res = xai.explain_taluka(row)
-            return {
-                "taluka_lgd_code": code,
-                "taluka_name": row["taluka_name"],
-                "taluka_name_mr": row["taluka_name_mr"],
-                "district_name": row["district_name"],
-                "as_of_date": d_str,
-                **res
-            }
+        hashes = get_model_hashes()
+        diag_hash = hashes.get("diagnostic", "") or self.inference_engine.model_hashes.get("diagnostic", "")
+        model_digest_short = diag_hash[:12] if diag_hash else "unknown"
+        cache_key = (code, d_str, model_digest_short)
 
-        return cache_manager.get_or_compute(key, _compute)
+        # Fast-path cache hit (never charged against uncached TreeSHAP budget)
+        with self._xai_cache_lock:
+            cached = self._xai_cache.get(cache_key)
+            if cached is not None:
+                return copy.deepcopy(cached), "hit"
+
+            flight_lock = self._xai_inflight_locks.get(cache_key)
+            if flight_lock is None:
+                flight_lock = threading.Lock()
+                self._xai_inflight_locks[cache_key] = flight_lock
+            self._xai_inflight_refs[cache_key] = self._xai_inflight_refs.get(cache_key, 0) + 1
+
+        try:
+            with flight_lock:
+                # Double-check after acquiring singleflight lock (coalesced waiters get hit)
+                with self._xai_cache_lock:
+                    cached = self._xai_cache.get(cache_key)
+                    if cached is not None:
+                        return copy.deepcopy(cached), "hit"
+
+                # Enforce global uncached TreeSHAP compute cap (sliding 60s window)
+                max_uncached = max(1, int(os.getenv("MAX_UNCACHED_XAI_PER_MIN", "20")))
+                now_mono = time.monotonic()
+                with self._xai_limiter_lock:
+                    while self._xai_miss_timestamps and (now_mono - self._xai_miss_timestamps[0]) >= 60.0:
+                        self._xai_miss_timestamps.popleft()
+                    if len(self._xai_miss_timestamps) >= max_uncached:
+                        raise RateLimitExceededError(
+                            "Uncached explainability compute budget exceeded. Please retry shortly."
+                        )
+                    self._xai_miss_timestamps.append(now_mono)
+
+                from ml.xai_engine import get_xai_engine
+                xai = get_xai_engine(
+                    model=self.inference_engine.diag_model,
+                    artifact=self.inference_engine.diag_artifact,
+                )
+                res = xai.explain_taluka(row)
+                payload = {
+                    "taluka_lgd_code": code,
+                    "taluka_name": str(row["taluka_name"]),
+                    "taluka_name_mr": str(row.get("taluka_name_mr", "")),
+                    "district_name": str(row["district_name"]),
+                    "as_of_date": d_str,
+                    "model_digest_short": model_digest_short,
+                    **res,
+                }
+                with self._xai_cache_lock:
+                    self._xai_cache[cache_key] = copy.deepcopy(payload)
+                return payload, "miss"
+        finally:
+            with self._xai_cache_lock:
+                remaining = self._xai_inflight_refs.get(cache_key, 1) - 1
+                if remaining <= 0:
+                    self._xai_inflight_refs.pop(cache_key, None)
+                    self._xai_inflight_locks.pop(cache_key, None)
+                else:
+                    self._xai_inflight_refs[cache_key] = remaining
+
+    def explain_taluka_v1(self, query: str, as_of_date: Optional[str] = None) -> Dict[str, Any]:
+        """
+        Backward-compatible wrapper returning cached or freshly computed TreeSHAP explanation payload.
+        """
+        payload, _ = self.explain_taluka_with_meta(query, as_of_date)
+        return payload
+
+    def get_system_status(self) -> Dict[str, Any]:
+        """Returns dataset coverage windows, row counts, latest calibrated period, and verified model hashes."""
+        panel_rows = len(self.master_df)
+        if panel_rows > 0:
+            p_start_y = int(self.master_df["year"].min())
+            p_start_m = int(self.master_df[self.master_df["year"] == p_start_y]["month"].min())
+            panel_start = f"{p_start_y}-{p_start_m:02d}"
+        else:
+            panel_start = None
+
+        res_rows = len(self.reservoirs_df)
+        res_dams = int(self.reservoirs_df["dam_name"].nunique()) if res_rows > 0 and "dam_name" in self.reservoirs_df.columns else 0
+        res_start = str(self.reservoirs_df["date"].min()) if res_rows > 0 and "date" in self.reservoirs_df.columns else None
+        res_end = str(self.reservoirs_df["date"].max()) if res_rows > 0 and "date" in self.reservoirs_df.columns else None
+
+        daily_count = len(self._daily_forecasts_map)
+        daily_as_of = None
+        if isinstance(self._daily_forecasts_doc, dict):
+            daily_as_of = self._daily_forecasts_doc.get("generated_at") or self._daily_forecasts_doc.get("as_of_date")
+
+        model_hashes = get_model_hashes() or dict(self.inference_engine.model_hashes)
+        diag_hash = model_hashes.get("diagnostic", "")
+
+        source_mode = "local_parquet_and_daily_snapshot" if daily_count > 0 else "local_parquet"
+        return {
+            "latest_period": self.latest_period,
+            "latest_year": self.latest_year,
+            "latest_month": self.latest_month,
+            "source_mode": source_mode,
+            "model_hashes": model_hashes,
+            "model_digest_short": diag_hash[:12] if diag_hash else "unknown",
+            "datasets": {
+                "master_panel": {
+                    "row_count": panel_rows,
+                    "talukas": len(self.latest_df),
+                    "districts": int(self.latest_df["district_name"].nunique()) if not self.latest_df.empty else 0,
+                    "period_start": panel_start,
+                    "period_end": self.latest_period,
+                },
+                "reservoirs": {
+                    "row_count": res_rows,
+                    "dams": res_dams,
+                    "date_start": res_start,
+                    "date_end": res_end,
+                },
+                "daily_forecasts": {
+                    "entry_count": daily_count,
+                    "as_of_date": daily_as_of,
+                },
+            },
+        }
 
     def get_adjacent_talukas(self, query: str, max_neighbors: int = 6) -> Dict[str, Any]:
         """
@@ -665,42 +865,9 @@ class BackendDataService:
     def get_district_summary(self, district_query: str) -> Dict[str, Any]:
         """
         Administrative aggregation of all talukas within a specified Maharashtra district.
+        Delegates alias/NFC/fuzzy resolution to backend.location_resolver.
         """
-        d_clean = district_query.strip().lower()
-        DISTRICT_ALIASES = {
-            "aurangabad": "Chhatrapati Sambhajinagar",
-            "औरंगाबाद": "Chhatrapati Sambhajinagar",
-            "छत्रपती संभाजीनगर": "Chhatrapati Sambhajinagar",
-            "osmanabad": "Dharashiv",
-            "उस्मानाबाद": "Dharashiv",
-            "धाराशिव": "Dharashiv",
-            "poona": "Pune",
-            "पुणे": "Pune",
-            "nasik": "Nashik",
-            "नाशिक": "Nashik",
-            "सोलापूर": "Solapur",
-            "अहमदनगर": "Ahmednagar",
-            "जालना": "Jalna",
-            "बीड": "Beed",
-            "नांदेड": "Nanded",
-            "लातूर": "Latur",
-            "परभणी": "Parbhani",
-            "हिंगोली": "Hingoli"
-        }
-        if d_clean in DISTRICT_ALIASES:
-            canonical_district = DISTRICT_ALIASES[d_clean]
-        else:
-            canonical_district = district_query.strip()
-
-        matches = self.latest_df[
-            (self.latest_df["district_name"].str.lower() == canonical_district.lower()) |
-            (self.latest_df["district_name_mr"] == canonical_district)
-        ]
-        if matches.empty:
-            matches = self.latest_df[self.latest_df["district_name"].str.lower().str.contains(canonical_district.lower(), regex=False)]
-
-        if matches.empty:
-            raise ValueError(f"District '{district_query}' not found in Maharashtra 36 districts.")
+        matches = resolve_district_from_df(district_query, self.latest_df)
 
         r0 = matches.iloc[0]
         d_name = str(r0["district_name"])
@@ -799,7 +966,7 @@ class BackendDataService:
         lat = float(row.get("latitude", 19.8762))
         lon = float(row.get("longitude", 75.3433))
         soil_moist = float(row.get("soil_moisture_index", 65.0))
-        dry_gap = int(row.get("dry_gap_days", 4))
+        dry_gap = int(row.get("max_consecutive_dry_days", 4))
 
         # 1. Fetch live 7-day weather from Open-Meteo API
         today_date = date.today()
@@ -903,7 +1070,7 @@ class BackendDataService:
                     })
                 fetched_weather = True
         except Exception as e:
-            print(f"[!] Open-Meteo fetch fallback for {taluka_name}: {e}")
+            logger.warning("[!] Open-Meteo fetch fallback for %s: %s", taluka_name, e)
             fetched_weather = False
 
         # Fallback generator if offline / rate-limited: based on seasonal latitude & current month
