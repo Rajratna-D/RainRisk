@@ -486,9 +486,6 @@ def resolve_taluka_from_index(
         ]
 
     suggestions = suggest_locations(cleaned, candidates, n=max_suggestions, cutoff=fuzzy_cutoff)
-    if not suggestions and not _contains_devanagari(cleaned):
-        # Also check Marathi names as fallback only if ASCII yielded nothing
-        pass
     msg = f"Taluka '{cleaned}' not found in the 194 monitored Maharashtra talukas."
     if suggestions:
         top = ", ".join(s["name"] for s in suggestions)

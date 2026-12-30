@@ -49,7 +49,7 @@ If you are using the web interfaces in Google Chrome, Microsoft Edge, or Brave, 
   ```
   https://rainrisk-vcra.onrender.com/mcp
   ```
-  *(Accepts remote HTTPS; automatically handles SSE handshake and tool discovery)*
+  *(Accepts remote HTTPS; uses Streamable HTTP handshake and tool discovery, with legacy SSE fallback at `/mcp/sse`)*
 * **Action:** Click **Continue**.
 * Claude establishes the secure handshake, discovers all 8 read-only tools (and 2 static resources), and enables the connector across your conversations.
 
