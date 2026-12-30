@@ -484,8 +484,10 @@ def _get_limiters() -> Tuple[anyio.CapacityLimiter, anyio.CapacityLimiter]:
 
 async def _run_in_thread(fn: Any, *args: Any, xai: bool = False) -> Any:
     general_limiter, xai_limiter = _get_limiters()
-    limiter = xai_limiter if xai else general_limiter
-    async with limiter:
+    async with general_limiter:
+        if xai:
+            async with xai_limiter:
+                return await anyio.to_thread.run_sync(fn, *args)
         return await anyio.to_thread.run_sync(fn, *args)
 
 
@@ -1127,12 +1129,23 @@ async def list_reservoirs(
     def _work() -> Dict[str, Any]:
         service = LazyServiceManager.get_service()
         reservoirs = service.get_reservoirs_list(district=district)
+        obs_dates = sorted(
+            str(r["date"])[:10] for r in reservoirs if r.get("date")
+        )
+        data_as_of = obs_dates[-1] if obs_dates else ""
+        meta = _build_meta(
+            service,
+            data_as_of=data_as_of,
+            is_latest_calibrated=False,
+        )
+        if obs_dates:
+            meta["date_range"] = {"earliest": obs_dates[0], "latest": obs_dates[-1]}
         return {
             "status": "SUCCESS",
             "count": len(reservoirs),
             "district_filter": district.strip() if isinstance(district, str) and district.strip() else None,
             "reservoirs": reservoirs,
-            "meta": _build_meta(service, data_as_of=service.latest_period, is_latest_calibrated=True),
+            "meta": meta,
         }
 
     try:

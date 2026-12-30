@@ -20,7 +20,9 @@ import json
 import os
 import subprocess
 import sys
+import time
 import unicodedata
+from typing import Optional
 
 import pytest
 from starlette.requests import Request
@@ -328,15 +330,17 @@ def test_05_historical_telemetry_and_real_model_fields():
         diag = latest_data["live_diagnosis"]
         assert "drought_probability" in diag
         assert 0.0 <= float(diag["drought_probability"]) <= 1.0
-        forecast = latest_data.get("30_day_forecast") or {}
-        if forecast:
-            assert forecast.get("trend_en") in ("Worsening", "Improving", "Stable")
+        assert latest_data["early_warning_30day"]["trend"] in ("Worsening", "Improving", "Stable")
 
-        # list_reservoirs sorted latest snapshot
+        # list_reservoirs sorted latest snapshot with reservoir-derived metadata
         res_dams = await mcp.call_tool("list_reservoirs", {})
         dams_data = _extract_mcp_payload(res_dams)
         assert dams_data["status"] == "SUCCESS"
         assert len(dams_data["reservoirs"]) >= 10
+        assert dams_data["meta"]["is_latest_calibrated"] is False
+        dam_dates = sorted(str(r["date"])[:10] for r in dams_data["reservoirs"] if r.get("date"))
+        if dam_dates:
+            assert dams_data["meta"]["data_as_of"] == dam_dates[-1]
 
     asyncio.run(_run())
 
@@ -435,22 +439,21 @@ def test_07_treeshap_singleflight_and_uncached_rate_limit(monkeypatch):
     from backend.mcp_server import mcp
     from backend.services import backend_service
 
-    # Clear XAI cache if exposed
-    for attr in ("_xai_cache", "xai_cache", "_shap_cache"):
-        cache = getattr(backend_service, attr, None)
-        if cache is not None and hasattr(cache, "clear"):
-            cache.clear()
-    for attr in ("_uncached_xai_limiter", "_xai_miss_cache", "_uncached_xai_calls"):
-        lim = getattr(backend_service, attr, None)
-        if lim is not None and hasattr(lim, "clear"):
-            lim.clear()
+    # Save and isolate XAI cache, miss-timestamp limiter state, and env budget
+    saved_env_budget = os.environ.get("MAX_UNCACHED_XAI_PER_MIN")
+    with backend_service._xai_cache_lock:
+        saved_cache = dict(backend_service._xai_cache)
+        backend_service._xai_cache.clear()
+    with backend_service._xai_limiter_lock:
+        saved_timestamps = list(backend_service._xai_miss_timestamps)
+        backend_service._xai_miss_timestamps.clear()
 
     async def _run():
         # First call for a fresh taluka -> cache miss
         r1 = await mcp.call_tool("explain_drought_prediction", {"taluka": "Khed"})
         d1 = _extract_mcp_payload(r1)
         assert d1["status"] == "SUCCESS"
-        assert d1["meta"]["cache"] in ("miss", "hit")
+        assert d1["meta"]["cache"] == "miss"
 
         # Second identical call -> MUST be cache hit
         r2 = await mcp.call_tool("explain_drought_prediction", {"taluka": "Khed"})
@@ -460,26 +463,31 @@ def test_07_treeshap_singleflight_and_uncached_rate_limit(monkeypatch):
 
         # Tighten uncached cap to 1 and verify cached hit STILL succeeds
         monkeypatch.setenv("MAX_UNCACHED_XAI_PER_MIN", "1")
-        if hasattr(backend_service, "_max_uncached_xai_per_min"):
-            monkeypatch.setattr(backend_service, "_max_uncached_xai_per_min", 1)
 
         r_hit = await mcp.call_tool("explain_drought_prediction", {"taluka": "Khed"})
         assert r_hit.is_error is not True
         d_hit = _extract_mcp_payload(r_hit)
         assert d_hit["meta"]["cache"] == "hit"
 
-        # Force uncached misses across distinct talukas until RATE_LIMITED triggers
-        saw_rate_limit = False
-        for t_name in ("Junnar", "Daund", "Indapur", "Shirur", "Karjat"):
-            res = await mcp.call_tool("explain_drought_prediction", {"taluka": t_name})
-            if res.is_error is True:
-                p = _extract_mcp_payload(res)
-                if p.get("error", {}).get("code") == "RATE_LIMITED":
-                    saw_rate_limit = True
-                    break
-        assert saw_rate_limit, "Expected uncached TreeSHAP calls to be shed with RATE_LIMITED once MAX_UNCACHED_XAI_PER_MIN is exceeded"
+        # Next uncached miss must be shed immediately with RATE_LIMITED
+        res = await mcp.call_tool("explain_drought_prediction", {"taluka": "Junnar"})
+        assert res.is_error is True
+        p = _extract_mcp_payload(res)
+        assert p.get("error", {}).get("code") == "RATE_LIMITED"
 
-    asyncio.run(_run())
+    try:
+        asyncio.run(_run())
+    finally:
+        with backend_service._xai_cache_lock:
+            backend_service._xai_cache.clear()
+            backend_service._xai_cache.update(saved_cache)
+        with backend_service._xai_limiter_lock:
+            backend_service._xai_miss_timestamps.clear()
+            backend_service._xai_miss_timestamps.extend(saved_timestamps)
+        if saved_env_budget is None:
+            os.environ.pop("MAX_UNCACHED_XAI_PER_MIN", None)
+        else:
+            os.environ["MAX_UNCACHED_XAI_PER_MIN"] = saved_env_budget
 
 
 # ---------------------------------------------------------------------------
@@ -560,22 +568,54 @@ def test_09_stdio_pure_jsonrpc_smoke():
             proc.stdin.write(json.dumps(msg) + "\n")
         proc.stdin.flush()
 
-        # Read lines until we have responses for id=1, 2, 3
+        # Read lines via bounded daemon threads with an overall deadline
+        import queue
         import threading
+
         stderr_chunks = []
+        stdout_q: "queue.Queue[Optional[str]]" = queue.Queue()
 
         def _drain_stderr():
             assert proc.stderr is not None
             for line in proc.stderr:
                 stderr_chunks.append(line)
 
-        t_err = threading.Thread(target=_drain_stderr, daemon=True)
-        t_err.start()
+        def _drain_stdout():
+            assert proc.stdout is not None
+            try:
+                for line in proc.stdout:
+                    stdout_q.put(line)
+            finally:
+                stdout_q.put(None)
 
+        t_err = threading.Thread(target=_drain_stderr, daemon=True)
+        t_out = threading.Thread(target=_drain_stdout, daemon=True)
+        t_err.start()
+        t_out.start()
+
+        deadline = time.monotonic() + 60.0
+        eof = False
         expected_ids = {1, 2, 3}
         while not expected_ids.issubset(parsed_ids.keys()):
-            line = proc.stdout.readline()
-            if not line:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                t_err.join(timeout=2)
+                pytest.fail(
+                    f"Timed out waiting for stdio JSON-RPC responses {sorted(expected_ids - set(parsed_ids))}.\n"
+                    f"STDOUT: {stdout_lines}\nSTDERR: {''.join(stderr_chunks)[:1000]}"
+                )
+            try:
+                line = stdout_q.get(timeout=min(remaining, 1.0))
+            except queue.Empty:
+                continue
+            if line is None:
+                eof = True
                 break
             stripped = line.strip()
             if not stripped:
@@ -590,8 +630,28 @@ def test_09_stdio_pure_jsonrpc_smoke():
                 parsed_ids[obj["id"]] = obj
 
         proc.stdin.close()
-        # Drain any trailing stdout lines to verify zero noise on exit
-        for line in proc.stdout:
+        # Drain any trailing stdout lines within the same overall deadline
+        while not eof:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                t_err.join(timeout=2)
+                pytest.fail(
+                    f"Timed out draining trailing stdout lines.\n"
+                    f"STDOUT: {stdout_lines}\nSTDERR: {''.join(stderr_chunks)[:1000]}"
+                )
+            try:
+                line = stdout_q.get(timeout=min(remaining, 1.0))
+            except queue.Empty:
+                continue
+            if line is None:
+                eof = True
+                break
             stripped = line.strip()
             if not stripped:
                 continue
@@ -604,7 +664,9 @@ def test_09_stdio_pure_jsonrpc_smoke():
             if "id" in obj:
                 parsed_ids[obj["id"]] = obj
 
-        proc.wait(timeout=30)
+        remaining_wait = max(1.0, deadline - time.monotonic())
+        proc.wait(timeout=remaining_wait)
+        t_out.join(timeout=2)
         t_err.join(timeout=5)
         stderr_out = "".join(stderr_chunks)
     finally:
