@@ -309,7 +309,10 @@ async def lifespan(app: FastAPI):
     logger.info("FastAPI Lifespan Startup: Pre-compiling TreeSHAP decision graph structure...")
     try:
         from ml.xai_engine import get_xai_engine
-        get_xai_engine()
+        get_xai_engine(
+            model=backend_service.inference_engine.diag_model,
+            artifact=backend_service.inference_engine.diag_artifact,
+        )
         logger.info("TreeSHAP Explainability Engine warm in memory.")
     except Exception as e:
         logger.warning("TreeSHAP engine pre-initialization encountered: %s", e)
@@ -567,7 +570,6 @@ async def handle_mcp_unified_gateway(request: Request, rest: str = ""):
         return JSONResponse(
             status_code=421,
             content={"error": "Misdirected Request", "detail": "Host header not allowed."},
-            headers=build_mcp_cors_headers(origin),
         )
 
     # 2. Dedicated /mcp CORS Preflight (bypasses Starlette CORSMiddleware completely)
