@@ -10,16 +10,13 @@ import os
 import sys
 import hashlib
 import secrets
+import threading
+import unicodedata
+from typing import Any, Dict, Optional, Tuple, Union
 import joblib
 import cachetools
 import pandas as pd
 import numpy as np
-
-if sys.platform.startswith("win"):
-    try:
-        sys.stdout.reconfigure(encoding="utf-8")
-    except Exception:
-        pass
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BASE_DIR not in sys.path:
@@ -31,10 +28,28 @@ ML_DIR = os.path.join(BASE_DIR, "ml")
 # Import Advisory Engine
 from ml.advisory_engine import get_farmer_advisory
 
-def verify_and_load_artifact(filepath: str, env_hash_key: str):
+_HASH_KEY_TO_ROLE: Dict[str, str] = {
+    "EXPECTED_HASH_DROUGHT_MODEL": "diagnostic",
+    "EXPECTED_HASH_FORECASTER": "forecaster",
+}
+_VERIFIED_HASHES: Dict[str, str] = {}
+_VERIFIED_HASHES_LOCK = threading.Lock()
+
+
+class UnsupportedPeriodError(ValueError):
+    """Raised when a requested (year, month) period is unavailable and fallback is disabled."""
+
+
+def get_model_hashes() -> Dict[str, str]:
+    """Returns actually verified SHA-256 hex digests for loaded model artifacts."""
+    with _VERIFIED_HASHES_LOCK:
+        return dict(_VERIFIED_HASHES)
+
+
+def verify_and_load_artifact(filepath: str, env_hash_key: str, return_hash: bool = False) -> Any:
     """
-    SEC-06: Computes SHA-256 before joblib.load() to prevent arbitrary code execution
-    via deserialization of tampered or untrusted model binaries.
+    SEC-06: Computes streaming SHA-256 (64 KB chunks) before joblib.load() to prevent
+    arbitrary code execution via deserialization of tampered or untrusted model binaries.
     """
     expected_hash = os.getenv(env_hash_key)
     KNOWN_HASHES = {
@@ -42,44 +57,71 @@ def verify_and_load_artifact(filepath: str, env_hash_key: str):
         "EXPECTED_HASH_FORECASTER": "737f7bc54652c26abeb974d868bc5f52ef945f5c0bdbffca425d39b4a775136a"
     }
     expected = expected_hash or KNOWN_HASHES.get(env_hash_key)
-    if expected:
-        with open(filepath, "rb") as f:
-            actual_hash = hashlib.sha256(f.read()).hexdigest()
-        if not secrets.compare_digest(actual_hash.lower(), expected.lower()):
-            raise PermissionError(f"Security Alert: SHA-256 integrity check failed for model artifact {filepath}!")
-    return joblib.load(filepath)
+
+    hasher = hashlib.sha256()
+    with open(filepath, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            hasher.update(chunk)
+    actual_hash = hasher.hexdigest()
+
+    if expected and not secrets.compare_digest(actual_hash.lower(), expected.lower()):
+        raise PermissionError(f"Security Alert: SHA-256 integrity check failed for model artifact {filepath}!")
+
+    role = _HASH_KEY_TO_ROLE.get(env_hash_key)
+    if role:
+        with _VERIFIED_HASHES_LOCK:
+            _VERIFIED_HASHES[role] = actual_hash
+
+    artifact = joblib.load(filepath)
+    if return_hash:
+        return artifact, actual_hash
+    return artifact
+
 
 class MahaRainRiskInference:
-    def __init__(self):
+    def __init__(self, panel_df: Optional[pd.DataFrame] = None):
         # Load Mode 1: Diagnostic Model with integrity verification
         diag_path = os.path.join(ML_DIR, "drought_model.joblib")
         if not os.path.exists(diag_path):
             raise FileNotFoundError(f"Diagnostic model artifact not found at {diag_path}")
-        self.diag_artifact = verify_and_load_artifact(diag_path, "EXPECTED_HASH_DROUGHT_MODEL")
+        self.diag_artifact, diag_hash = verify_and_load_artifact(
+            diag_path, "EXPECTED_HASH_DROUGHT_MODEL", return_hash=True
+        )
         self.diag_model = self.diag_artifact["model"]
 
         # Load Mode 2: Forecaster Model with integrity verification
         fore_path = os.path.join(ML_DIR, "drought_forecaster.joblib")
         if not os.path.exists(fore_path):
             raise FileNotFoundError(f"Forecaster model artifact not found at {fore_path}")
-        self.fore_artifact = verify_and_load_artifact(fore_path, "EXPECTED_HASH_FORECASTER")
+        self.fore_artifact, fore_hash = verify_and_load_artifact(
+            fore_path, "EXPECTED_HASH_FORECASTER", return_hash=True
+        )
         self.fore_model = self.fore_artifact["model"]
+
+        self.model_hashes: Dict[str, str] = {
+            "diagnostic": diag_hash,
+            "forecaster": fore_hash,
+        }
 
         self.feature_names = self.diag_artifact["feature_names"]
         self.medians = self.diag_artifact.get("feature_medians", {})
         self.labels_en = self.diag_artifact["labels_en"]
         self.labels_mr = self.diag_artifact["labels_mr"]
 
-        # Load Master Panel for telemetry lookup
-        panel_path = os.path.join(PROCESSED_DIR, "master_panel.parquet")
-        self.panel_df = pd.read_parquet(panel_path)
-        self.panel_df = self.panel_df.sort_values(["taluka_name", "year", "month"]).reset_index(drop=True)
+        # Reuse injected panel_df when provided to avoid double-reading master_panel.parquet
+        if panel_df is not None:
+            self.panel_df = panel_df.sort_values(["taluka_lgd_code", "year", "month"]).reset_index(drop=True)
+        else:
+            panel_path = os.path.join(PROCESSED_DIR, "master_panel.parquet")
+            self.panel_df = pd.read_parquet(panel_path)
+            self.panel_df = self.panel_df.sort_values(["taluka_lgd_code", "year", "month"]).reset_index(drop=True)
 
-        # Pre-build fast O(1) indexed lookup dictionaries and bounded cache (BUG-06 / PERF-04)
+        # Pre-build fast O(1) slice-backed lookup dictionaries and bounded cache (BUG-06 / PERF-04)
         self._by_lgd: Dict[int, pd.DataFrame] = {}
         self._by_name: Dict[str, pd.DataFrame] = {}
         self._by_name_mr: Dict[str, pd.DataFrame] = {}
         self._inference_cache: cachetools.TTLCache = cachetools.TTLCache(maxsize=500, ttl=21600)
+        self._cache_lock = threading.Lock()
 
         # Encoders for forecaster features
         self.zone_map = self.fore_artifact.get("zone_map", {})
@@ -91,26 +133,40 @@ class MahaRainRiskInference:
             soils = sorted(self.panel_df["soil_type"].dropna().unique())
             self.soil_map = {s: float(i) for i, s in enumerate(soils)}
 
-        for code, group in self.panel_df.groupby("taluka_lgd_code"):
-            sorted_g = group.sort_values(["year", "month"]).reset_index(drop=True)
-            self._by_lgd[int(code)] = sorted_g
-            t_name = str(sorted_g.iloc[0]["taluka_name"]).strip().lower()
-            self._by_name[t_name] = sorted_g
-            if "taluka_name_mr" in sorted_g.columns:
-                t_mr = str(sorted_g.iloc[0]["taluka_name_mr"]).strip()
-                if t_mr:
-                    self._by_name_mr[t_mr] = sorted_g
+        has_mr = "taluka_name_mr" in self.panel_df.columns
+        for code, idxs in self.panel_df.groupby("taluka_lgd_code", sort=False).indices.items():
+            start = int(idxs[0])
+            end = int(idxs[-1]) + 1
+            if len(idxs) == (end - start):
+                sorted_g = self.panel_df.iloc[start:end]
+            else:
+                sorted_g = self.panel_df.iloc[idxs].sort_values(["year", "month"])
 
-    def analyze_taluka(self, taluka_query: str, year: int = 2026, month: int = 10):
+            self._by_lgd[int(code)] = sorted_g
+            t_name = unicodedata.normalize("NFC", str(sorted_g.iloc[0]["taluka_name"]).strip()).lower()
+            self._by_name[t_name] = sorted_g
+            if has_mr:
+                t_mr_raw = sorted_g.iloc[0]["taluka_name_mr"]
+                if pd.notna(t_mr_raw):
+                    t_mr = unicodedata.normalize("NFC", str(t_mr_raw).strip())
+                    if t_mr:
+                        self._by_name_mr[t_mr] = sorted_g
+
+    def analyze_taluka(
+        self,
+        taluka_query: str,
+        year: Optional[int] = None,
+        month: Optional[int] = None,
+        allow_fallback: bool = True,
+    ) -> Dict[str, Any]:
         """
         Runs dual-mode evaluation and advisory lookup for any Maharashtra taluka.
-        Fast O(1) indexed lookup with in-memory inference caching.
+        Fast O(1) indexed lookup with thread-safe in-memory inference caching.
         """
-        clean_q = taluka_query.strip().strip("/")
-        cache_key = (clean_q.lower(), year, month)
-        if cache_key in self._inference_cache:
-            return self._inference_cache[cache_key]
+        if (year is None) != (month is None):
+            raise UnsupportedPeriodError("Both 'year' and 'month' must be provided together, or both omitted.")
 
+        clean_q = unicodedata.normalize("NFC", str(taluka_query)).strip().strip("/")
         matches = None
 
         # 1. Exact numeric LGD code match (O(1))
@@ -125,15 +181,15 @@ class MahaRainRiskInference:
             if matches is None:
                 matches = self._by_name_mr.get(clean_q)
 
-            # 4. English substring fallback
-            if matches is None:
+            # 4. English substring fallback (requires len >= 2)
+            if matches is None and len(clean_q) >= 2:
                 for name, df in self._by_name.items():
                     if q_lower in name:
                         matches = df
                         break
 
-            # 5. Marathi substring fallback
-            if matches is None:
+            # 5. Marathi substring fallback (requires len >= 2)
+            if matches is None and len(clean_q) >= 2:
                 for name_mr, df in self._by_name_mr.items():
                     if clean_q in name_mr:
                         matches = df
@@ -142,14 +198,28 @@ class MahaRainRiskInference:
         if matches is None or matches.empty:
             raise ValueError(f"Taluka '{taluka_query}' not found in Maharashtra 194-taluka master database.")
 
-        # Find row for target year and month (or latest available)
-        row_match = matches[(matches["year"] == year) & (matches["month"] == month)]
-        if row_match.empty:
+        # Determine target row for year/month (default dynamically to latest available for this taluka)
+        if year is None and month is None:
             row_match = matches.tail(1)
+        else:
+            row_match = matches[(matches["year"] == year) & (matches["month"] == month)]
+            if row_match.empty:
+                if not allow_fallback:
+                    raise UnsupportedPeriodError(f"Unsupported period {int(year)}-{int(month):02d}")
+                row_match = matches.tail(1)
 
         row = row_match.iloc[0]
-        taluka_name = row["taluka_name"]
-        district_name = row["district_name"]
+        taluka_name = str(row["taluka_name"])
+        district_name = str(row["district_name"])
+        taluka_lgd = int(row["taluka_lgd_code"])
+        actual_year = int(row["year"])
+        actual_month = int(row["month"])
+
+        cache_key = (taluka_lgd, actual_year, actual_month)
+        with self._cache_lock:
+            cached = self._inference_cache.get(cache_key)
+        if cached is not None:
+            return cached
 
         # 1. Prepare Features for Model 1 (Diagnostic - 19 features)
         diag_features = self.diag_artifact["feature_names"]
@@ -170,16 +240,22 @@ class MahaRainRiskInference:
         else:
             diag_pred = int(np.argmax(diag_proba))
 
+        if len(diag_proba) > 0:
+            drought_probability = round(max(0.0, min(1.0, 1.0 - float(diag_proba[0]))), 4)
+        else:
+            drought_probability = round(float(diag_proba[diag_pred]), 4)
+
         # 2. Prepare Features for Model 2 (Forecaster - 31 features)
         fore_features = self.fore_artifact["feature_names"]
         fore_medians = self.fore_artifact.get("feature_medians", {})
 
-        # Dynamic features calculation from taluka history if available
-        t_history = matches.sort_values(["year", "month"])
-        idx_list = t_history.index.tolist()
+        # Dynamic features calculation from already-sorted taluka history
         curr_idx = row_match.index[0]
-        pos = idx_list.index(curr_idx) if curr_idx in idx_list else -1
-        prev_row = t_history.iloc[pos - 1] if pos > 0 else row
+        pos = matches.index.get_loc(curr_idx)
+        if isinstance(pos, (int, np.integer)) and int(pos) > 0:
+            prev_row = matches.iloc[int(pos) - 1]
+        else:
+            prev_row = row
 
         dyn_dict = {
             "current_risk_tier": diag_pred,
@@ -187,10 +263,10 @@ class MahaRainRiskInference:
             "delta_spi3": float(row.get("spi_3", 0.0)) - float(prev_row.get("spi_3", 0.0)),
             "delta_temp_max": float(row.get("temp_max_mean", 30.0)) - float(prev_row.get("temp_max_mean", 30.0)),
             "delta_dam_storage": float(row.get("district_dam_storage_pct", 75.0)) - float(prev_row.get("district_dam_storage_pct", 75.0)),
-            "month_sin": float(np.sin(2 * np.pi * row["month"] / 12.0)),
-            "month_cos": float(np.cos(2 * np.pi * row["month"] / 12.0)),
-            "is_monsoon": 1 if row["month"] in [6, 7, 8, 9] else 0,
-            "is_kharif_peak": 1 if row["month"] in [7, 8] else 0,
+            "month_sin": float(np.sin(2 * np.pi * actual_month / 12.0)),
+            "month_cos": float(np.cos(2 * np.pi * actual_month / 12.0)),
+            "is_monsoon": 1 if actual_month in [6, 7, 8, 9] else 0,
+            "is_kharif_peak": 1 if actual_month in [7, 8] else 0,
             "zone_encoded": float(self.zone_map.get(str(row.get("agro_climatic_zone", "Unknown")), -1.0)),
             "soil_encoded": float(self.soil_map.get(str(row.get("soil_type", "Medium Black Soil")), -1.0))
         }
@@ -220,6 +296,13 @@ class MahaRainRiskInference:
         else:
             fore_pred = int(np.argmax(fore_proba))
 
+        if fore_pred > diag_pred:
+            trend_en = "Worsening"
+        elif fore_pred < diag_pred:
+            trend_en = "Improving"
+        else:
+            trend_en = "Stable"
+
         # 3. Advisory Lookup
         advisory = get_farmer_advisory(
             district_name=district_name,
@@ -229,23 +312,32 @@ class MahaRainRiskInference:
             dam_pct=float(row.get("district_dam_storage_pct", 75.0))
         )
 
+        latest_row = matches.iloc[-1]
+        is_latest_calibrated = (actual_year, actual_month) == (int(latest_row["year"]), int(latest_row["month"]))
+        diag_digest = self.model_hashes.get("diagnostic", "")
+
         result = {
             "meta": {
                 "taluka": taluka_name,
                 "district": district_name,
-                "period": f"{row['year']}-{str(row['month']).zfill(2)}"
+                "taluka_lgd_code": taluka_lgd,
+                "period": f"{actual_year}-{actual_month:02d}",
+                "is_latest_calibrated": is_latest_calibrated,
+                "model_digest_short": diag_digest[:12],
             },
             "live_diagnosis": {
                 "category_code": diag_pred,
                 "label_en": self.labels_en[diag_pred],
                 "label_mr": self.labels_mr[diag_pred],
-                "confidence_pct": round(float(diag_proba[diag_pred]) * 100, 1)
+                "confidence_pct": round(float(diag_proba[diag_pred]) * 100, 1),
+                "drought_probability": drought_probability,
             },
             "30_day_forecast": {
                 "category_code": fore_pred,
                 "label_en": self.labels_en[fore_pred],
                 "label_mr": self.labels_mr[fore_pred],
-                "confidence_pct": round(float(fore_proba[fore_pred]) * 100, 1)
+                "confidence_pct": round(float(fore_proba[fore_pred]) * 100, 1),
+                "trend_en": trend_en,
             },
             "telemetry_gauges": {
                 "spi_3": round(float(row.get("spi_3", 0.0)), 2),
@@ -256,15 +348,19 @@ class MahaRainRiskInference:
             "advisory": advisory
         }
 
-        # Cache by query, taluka name, and LGD code
-        self._inference_cache[cache_key] = result
-        self._inference_cache[(taluka_name.lower(), year, month)] = result
-        if "taluka_lgd_code" in row:
-            self._inference_cache[(str(int(row["taluka_lgd_code"])), year, month)] = result
+        with self._cache_lock:
+            self._inference_cache[cache_key] = result
 
         return result
 
+
 if __name__ == "__main__":
+    if sys.platform.startswith("win"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8")
+        except Exception:
+            pass
+
     engine = MahaRainRiskInference()
 
     test_talukas = ["Paithan", "Baramati", "Mehkar"]

@@ -14,12 +14,6 @@ import sys
 import json
 from typing import Dict, Any, Optional
 
-if sys.platform.startswith("win"):
-    try:
-        sys.stdout.reconfigure(encoding="utf-8")
-    except Exception:
-        pass
-
 # Official University Allocations across all 36 Districts
 UNIVERSITY_MAPPING = {
     # VNMKV Parbhani (Marathwada)
@@ -270,6 +264,12 @@ def get_farmer_advisory(
     return advisory
 
 if __name__ == "__main__":
+    if sys.platform.startswith("win"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8")
+        except Exception:
+            pass
+
     # Test on Paithan (Aurangabad) and Baramati (Pune)
     print("=" * 70)
     print(" Testing MahaRainRisk Bilingual Advisory Engine")
