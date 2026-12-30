@@ -6,13 +6,12 @@ margin log-odds into vernacular farmer explanations in Marathi and English.
 """
 
 import os
-import sys
 import time
 import logging
+import threading
 from typing import Dict, Any, List, Optional
 import numpy as np
 import pandas as pd
-import joblib
 import shap
 
 logger = logging.getLogger("MahaRainRisk-XAI")
@@ -146,20 +145,33 @@ class MahaRainRiskXAI:
     Pre-compiles TreeSHAP C++ graph structures once into memory for sub-15ms inference.
     """
 
-    def __init__(self, model_path: Optional[str] = None):
-        if model_path is None:
-            model_path = os.path.join(ML_DIR, "drought_model.joblib")
+    def __init__(
+        self,
+        model_path: Optional[str] = None,
+        model: Any = None,
+        artifact: Optional[Dict[str, Any]] = None,
+    ):
+        self._shap_lock = threading.Lock()
 
-        if not os.path.exists(model_path):
-            raise FileNotFoundError(f"Model artifact for XAI missing at {model_path}")
+        if artifact is not None:
+            logger.info("[*] Reusing injected diagnostic model artifact for XAI (no duplicate deserialization).")
+            loaded_artifact = artifact
+            self.model = model if model is not None else loaded_artifact["model"]
+        else:
+            if model_path is None:
+                model_path = os.path.join(ML_DIR, "drought_model.joblib")
 
-        logger.info("[*] Loading Diagnostic ML model for XAI from %s...", model_path)
-        from ml.predict import verify_and_load_artifact
-        artifact = verify_and_load_artifact(model_path, "EXPECTED_HASH_DROUGHT_MODEL")
-        self.model = artifact["model"]
-        self.feature_names: List[str] = artifact["feature_names"]
-        self.labels_en: List[str] = artifact.get("labels_en", ["Safe", "Watch", "Alert", "Severe", "Extreme"])
-        self.labels_mr: List[str] = artifact.get("labels_mr", [
+            if not os.path.exists(model_path):
+                raise FileNotFoundError(f"Model artifact for XAI missing at {model_path}")
+
+            logger.info("[*] Loading Diagnostic ML model for XAI from %s...", model_path)
+            from ml.predict import verify_and_load_artifact
+            loaded_artifact = verify_and_load_artifact(model_path, "EXPECTED_HASH_DROUGHT_MODEL")
+            self.model = model if model is not None else loaded_artifact["model"]
+
+        self.feature_names: List[str] = loaded_artifact["feature_names"]
+        self.labels_en: List[str] = loaded_artifact.get("labels_en", ["Safe", "Watch", "Alert", "Severe", "Extreme"])
+        self.labels_mr: List[str] = loaded_artifact.get("labels_mr", [
             "सुरक्षित",
             "लक्ष द्या (कमी धोका)",
             "सतर्क राहा (मध्यम)",
@@ -168,12 +180,12 @@ class MahaRainRiskXAI:
         ])
 
         # Precompute feature medians without duplicating parquet in memory (PERF-07)
-        if "feature_medians" in artifact and artifact["feature_medians"]:
-            self.medians = artifact["feature_medians"]
+        if loaded_artifact.get("feature_medians"):
+            self.medians = loaded_artifact["feature_medians"]
         else:
             panel_path = os.path.join(PROCESSED_DIR, "master_panel.parquet")
             if os.path.exists(panel_path):
-                panel_df = pd.read_parquet(panel_path)
+                panel_df = pd.read_parquet(panel_path, columns=self.feature_names)
                 self.medians = panel_df[self.feature_names].median().to_dict()
             else:
                 self.medians = {f: 0.0 for f in self.feature_names}
@@ -222,8 +234,9 @@ class MahaRainRiskXAI:
         else:
             calc_conf = round(float(confidence_pct), 1)
 
-        # Compute exact Shapley values
-        shap_values = self.explainer.shap_values(X_df)
+        # Compute exact Shapley values under lock for thread-safe concurrent execution
+        with self._shap_lock:
+            shap_values = self.explainer.shap_values(X_df)
 
         # Robust multi-class shape extractor
         # Handles (1, n_features, n_classes), list of (1, n_features), or 2D arrays
@@ -338,12 +351,19 @@ class MahaRainRiskXAI:
             return msg
 
 
-# Module-level singleton pattern
+# Module-level singleton pattern (thread-safe double-checked init)
 _XAI_ENGINE_INSTANCE: Optional[MahaRainRiskXAI] = None
+_XAI_INIT_LOCK = threading.Lock()
 
-def get_xai_engine() -> MahaRainRiskXAI:
+
+def get_xai_engine(
+    model: Any = None,
+    artifact: Optional[Dict[str, Any]] = None,
+) -> MahaRainRiskXAI:
     """Returns the pre-initialized singleton instance of the TreeSHAP XAI Engine."""
     global _XAI_ENGINE_INSTANCE
     if _XAI_ENGINE_INSTANCE is None:
-        _XAI_ENGINE_INSTANCE = MahaRainRiskXAI()
+        with _XAI_INIT_LOCK:
+            if _XAI_ENGINE_INSTANCE is None:
+                _XAI_ENGINE_INSTANCE = MahaRainRiskXAI(model=model, artifact=artifact)
     return _XAI_ENGINE_INSTANCE

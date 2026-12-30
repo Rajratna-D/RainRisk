@@ -8,7 +8,10 @@ import os
 import re
 import hashlib
 import asyncio
+import logging
 from typing import Optional, Dict
+
+logger = logging.getLogger("maharainrisk.tts")
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CACHE_DIR = os.path.join(BASE_DIR, "frontend", "assets", "audio", "cache")
@@ -130,7 +133,7 @@ class TTSService:
                     os.replace(temp_filepath, filepath)
                     return filepath
             except Exception as e:
-                print(f"[TTS] Edge-TTS notice for {cache_key}: {e}, falling back to gTTS...")
+                logger.warning("Edge-TTS notice for %s: %s; falling back to gTTS...", cache_key, e)
 
             # 2. Fallback to gTTS (Google Marathi/English)
             try:
@@ -142,7 +145,7 @@ class TTSService:
                     os.replace(temp_filepath, filepath)
                     return filepath
             except Exception as e:
-                print(f"[TTS] gTTS fallback error for {cache_key}: {e}")
+                logger.warning("gTTS fallback error for %s: %s", cache_key, e)
 
             raise RuntimeError("Failed to generate audio via both primary and fallback engines.")
         finally:
