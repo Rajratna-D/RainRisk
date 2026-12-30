@@ -24,11 +24,13 @@ if sys.platform.startswith("win"):
         pass
 
 from backend.mcp_server import mcp, normalize_taluka_query, CANONICAL_TALUKA_ALIASES
+from backend.location_resolver import DISTRICT_ALIASES, normalize_district_query
 
 
 @pytest.fixture(autouse=True)
-def clean_rate_limit():
+def clean_rate_limit(monkeypatch):
     from backend.main import MCP_RATE_LIMIT_CACHE
+    monkeypatch.setenv("ENVIRONMENT", "test")
     MCP_RATE_LIMIT_CACHE.clear()
     yield
     MCP_RATE_LIMIT_CACHE.clear()
@@ -46,23 +48,38 @@ def extract_tool_result(call_res) -> dict:
 
 
 def test_mcp_server_initialization_and_tool_discovery():
-    """Verifies that the MCP server initializes cleanly and exposes exactly 6 tools."""
+    """Verifies that the MCP server initializes cleanly and exposes 8 read-only tools and 2 resources."""
     async def _run():
         tools = await mcp.list_tools()
         tool_names = [t.name for t in tools]
-        
+
         expected_tools = [
             "get_taluka_risk",
             "explain_drought_prediction",
             "get_bilingual_advisory",
             "get_state_drought_summary",
             "get_adjacent_talukas",
-            "get_district_summary"
+            "get_district_summary",
+            "compare_talukas",
+            "list_reservoirs",
         ]
-        
-        assert len(tools) == 6, f"Expected 6 MCP tools, got {len(tools)}: {tool_names}"
+
+        assert len(tools) == 8, f"Expected 8 MCP tools, got {len(tools)}: {tool_names}"
         for exp in expected_tools:
             assert exp in tool_names, f"Tool '{exp}' missing from registered MCP tools!"
+
+        # Verify ToolAnnotations(read_only_hint=True) on all 8 tools
+        for tool in tools:
+            ann = getattr(tool, "annotations", None)
+            assert ann is not None, f"Tool '{tool.name}' missing annotations!"
+            assert ann.read_only_hint is True, f"Tool '{tool.name}' must have read_only_hint=True!"
+
+        # Verify 2 static resources
+        resources = await mcp.list_resources()
+        resource_uris = [str(r.uri) for r in resources]
+        assert len(resources) == 2, f"Expected 2 MCP resources, got {len(resources)}: {resource_uris}"
+        assert "maharainrisk://talukas" in resource_uris
+        assert "maharainrisk://status" in resource_uris
 
     asyncio.run(_run())
 
@@ -219,36 +236,52 @@ def test_tool_get_district_summary_administrative_rollup():
 
 
 def test_mcp_alias_normalizer_and_error_handling():
-    """Verifies historical name resolution and graceful error handling on non-existent regions."""
+    """Verifies historical LGD taluka/district alias separation and sanitized error handling."""
     async def _run():
-        norm_aurangabad = normalize_taluka_query("Aurangabad")
-        assert norm_aurangabad == "Chhatrapati Sambhajinagar"
-        
-        norm_osmanabad = normalize_taluka_query("Osmanabad")
-        assert norm_osmanabad == "Dharashiv"
-        
+        # Taluka names preserve real LGD taluka_name rows
+        assert normalize_taluka_query("Aurangabad") == "Aurangabad"
+        assert normalize_taluka_query("Osmanabad") == "Osmanabad"
+
+        # District aliases resolve to exact LGD district_name rows
+        assert DISTRICT_ALIASES.get("aurangabad") == "Chhatrapati Sambhajinagar"
+        assert DISTRICT_ALIASES.get("chhatrapati sambhajinagar") == "Chhatrapati Sambhajinagar"
+        assert DISTRICT_ALIASES.get("osmanabad") == "Dharashiv"
+        assert DISTRICT_ALIASES.get("dharashiv") == "Dharashiv"
+        assert DISTRICT_ALIASES.get("ahilyanagar") == "Ahmednagar"
+        assert DISTRICT_ALIASES.get("ahmednagar") == "Ahmednagar"
+        assert DISTRICT_ALIASES.get("buldhana") == "Buldhana"
+        assert normalize_district_query("Chhatrapati Sambhajinagar") == "Chhatrapati Sambhajinagar"
+        assert normalize_district_query("Dharashiv") == "Dharashiv"
+        assert normalize_district_query("Ahilyanagar") == "Ahmednagar"
+        assert normalize_district_query("Ahmednagar") == "Ahmednagar"
+        assert normalize_district_query("Buldhana") == "Buldhana"
+
         res_err = await mcp.call_tool("get_taluka_risk", {"taluka": "Atlantis_Imaginary_Taluka"})
+        assert res_err.is_error is True
         data_err = extract_tool_result(res_err)
         assert data_err["status"] == "ERROR"
-        assert "Atlantis_Imaginary_Taluka" in data_err["message"]
+        assert "error" in data_err
+        assert data_err["error"]["code"] == "NOT_FOUND"
+        assert "message" in data_err["error"]
 
     asyncio.run(_run())
 
 
 def test_mcp_gateway_options_preflight():
-    """T-01: OPTIONS /mcp returns 204 with CORS wildcard for Claude Web and Gemini Web."""
+    """T-01: OPTIONS /mcp returns 204 with exact origin reflection (no wildcard *)."""
     from starlette.testclient import TestClient
     from backend.main import app
 
     with TestClient(app) as client:
-        res = client.options("/mcp")
+        res = client.options("/mcp", headers={"Origin": "https://claude.ai"})
         assert res.status_code == 204
-        assert res.headers.get("access-control-allow-origin") == "*"
+        assert res.headers.get("access-control-allow-origin") == "https://claude.ai"
+        assert res.headers.get("access-control-allow-origin") != "*"
         assert "OPTIONS" in res.headers.get("access-control-allow-methods", "")
 
 
 def test_mcp_gateway_browser_get_returns_json():
-    """T-02: GET /mcp with browser headers returns 200 JSON with universal_link."""
+    """T-02: GET /mcp with browser headers returns 200 JSON with universal_link and 8 tools / 2 resources."""
     from starlette.testclient import TestClient
     from backend.main import app
 
@@ -259,7 +292,8 @@ def test_mcp_gateway_browser_get_returns_json():
         assert data["status"] == "operational"
         assert "universal_link" in data
         assert "https://rainrisk-vcra.onrender.com/mcp" in data["universal_link"]
-        assert data["tools_count"] == 6
+        assert data["tools_count"] == 8
+        assert data["resources_count"] == 2
 
 
 def test_mcp_gateway_rate_limit_60rps():
@@ -281,7 +315,7 @@ def test_mcp_gateway_rate_limit_60rps():
 
 
 def test_mcp_gateway_cors_header_on_post():
-    """T-04: POST /mcp JSON-RPC response always carries Access-Control-Allow-Origin: *."""
+    """T-04: POST /mcp JSON-RPC response reflects allowed Origin exactly (no wildcard *)."""
     from starlette.testclient import TestClient
     from backend.main import app, MCP_RATE_LIMIT_CACHE
 
@@ -289,6 +323,7 @@ def test_mcp_gateway_cors_header_on_post():
     with TestClient(app) as client:
         res = client.post(
             "/mcp",
+            headers={"Origin": "https://claude.ai"},
             json={
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -301,7 +336,8 @@ def test_mcp_gateway_cors_header_on_post():
             }
         )
         assert res.status_code == 200
-        assert res.headers.get("access-control-allow-origin") == "*"
+        assert res.headers.get("access-control-allow-origin") == "https://claude.ai"
+        assert res.headers.get("access-control-allow-origin") != "*"
     MCP_RATE_LIMIT_CACHE.clear()
 
 

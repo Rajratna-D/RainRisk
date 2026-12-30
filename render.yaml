@@ -26,3 +26,15 @@ services:
         value: "5432"
       - key: CORS_ORIGINS
         value: "https://maharainrisk.vercel.app,https://maharainrisk.pages.dev,http://localhost:3000"
+      - key: ALLOW_DEV_TUNNELS
+        value: "false"
+      - key: TRUSTED_PROXY_HOPS
+        value: "1"
+      - key: MCP_MAX_SESSIONS
+        value: "50"
+      - key: MCP_MAX_CONCURRENCY
+        value: "2"
+      - key: MAX_UNCACHED_XAI_PER_MIN
+        value: "20"
+      - key: ADMIN_API_KEY
+        sync: false

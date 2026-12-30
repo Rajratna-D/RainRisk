@@ -32,7 +32,7 @@
 4. **TreeSHAP Explainable AI (XAI):**
    * Polynomial-time instance-level feature attribution identifying Top 3 Risk Escalators and Top 1 Mitigating Buffer with natural Marathi/English narratives.
 5. **Universal AI Agent Interoperability (FastMCP):**
-   * Live remote MCP server exposing 6 typed agronomic tools over SSE for Claude Web, ChatGPT Web, and Google Gemini Web.
+   * Live remote MCP server exposing 8 typed read-only agronomic tools and 2 resources over Streamable HTTP & SSE for Claude Web, ChatGPT Web, and Google Gemini Web.
 6. **4 State Agricultural University Advisories:**
    * **MPKV Rahuri** (Western Maharashtra & Scarcity Zone)
    * **VNMKV Parbhani** (Marathwada Division)
@@ -60,7 +60,7 @@ flowchart TD
         M1["Mode 1: RF Diagnostic (99.05% OOB)"]
         M2["Mode 2: 30-Day Forecaster (81.12% OOB)"]
         XAI["TreeSHAP Explainer Engine (Polynomial Time)"]
-        MCP["FastMCP Server (6 Enterprise Tools)"]
+        MCP["FastMCP Server (8 Tools + 2 Resources)"]
         TTS["Edge-TTS Bilingual Neural Voice Engine"]
     end
 
@@ -102,7 +102,7 @@ MahaRainRisk/
 │   ├── main.py                     # FastAPI application, CORS, lifespan & route definitions
 │   ├── cache.py                    # Multi-tier TTLCache engine & pre-warming (<2ms)
 │   ├── db.py                       # PostgreSQL connection pool & SQLi defense
-│   ├── mcp_server.py               # FastMCP server exposing 6 enterprise AI tools
+│   ├── mcp_server.py               # FastMCP server exposing 8 read-only tools & 2 resources
 │   ├── schemas.py                  # Strict Pydantic V2 validation models
 │   ├── services.py                 # Telemetry, inference, spatial adjacency & rollups
 │   ├── tts_service.py              # Microsoft Edge neural speech engine (MR/EN)
@@ -207,7 +207,7 @@ docker run -p 8000:8000 maharainrisk
 | `GET` | `/api/compare` | Head-to-head agronomic comparison between any two talukas |
 | `GET` | `/api/map/geojson` | Taluka boundary polygons with dynamic risk color coding |
 | `GET` | `/api/audio/advisory/{query}` | Natural bilingual Marathi/English neural speech audio stream |
-| `GET` | `/mcp` *(or `/mcp/sse`)* | **Model Context Protocol (FastMCP):** Remote SSE stream for AI agents |
+| `GET/POST` | `/mcp` *(or `/mcp/sse`)* | **Model Context Protocol (FastMCP):** Streamable HTTP & SSE gateway (8 tools, 2 resources) for AI agents |
 | `GET` | `/api/v1/cache/stats` | Observability endpoint returning in-memory TTLCache hit/miss ratios |
 
 *Interactive Swagger documentation is available at [https://rainrisk-vcra.onrender.com/docs](https://rainrisk-vcra.onrender.com/docs).*

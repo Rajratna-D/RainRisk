@@ -110,8 +110,9 @@ def test_phase9_spatial_adjacency_concurrency():
         assert all(count > 0 for count in results)
 
 
-def test_phase9_mcp_streamable_http_and_browser_concurrency():
+def test_phase9_mcp_streamable_http_and_browser_concurrency(monkeypatch):
     """Verifies dual-mode MCP endpoint handles concurrent browser and Streamable HTTP queries correctly."""
+    monkeypatch.setenv("ENVIRONMENT", "test")
     with TestClient(app) as client:
         # 1. Gemini / Modern Agent POST initialize
         gemini_init_payload = {
@@ -133,7 +134,7 @@ def test_phase9_mcp_streamable_http_and_browser_concurrency():
         assert resp_get.status_code == 200
         data = resp_get.json()
         assert data["status"] == "operational"
-        assert data["tools_count"] == 6
+        assert data["tools_count"] == 8
         assert "Streamable HTTP" in data["transports"]
 
         # 3. Trailing slash tolerance
