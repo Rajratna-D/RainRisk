@@ -7,7 +7,7 @@
 ## 📌 Executive Summary
 
 MahaRainRisk is equipped with a **Dual-Protocol Agent Engine**:
-1. **Model Context Protocol (FastMCP 2.x):** Served over Server-Sent Events (SSE) at `/mcp/sse` and `stdio`.
+1. **Model Context Protocol (`mcp==2.3.0`):** Served over **Streamable HTTP** at `/mcp` (canonical), legacy **SSE** at `/mcp/sse`, and OS-isolated `stdio` (8 read-only tools + 2 static resources).
 2. **OpenAPI 3.1 REST Specification:** Served at `/openapi.json`.
 
 This architecture enables **100% of major AI clients** (Claude, Cursor, ChatGPT, Antigravity, LibreChat) and ordinary web users to interact with Maharashtra's drought telemetry without cloning code or running local scripts.
@@ -51,7 +51,7 @@ If you are using the web interfaces in Google Chrome, Microsoft Edge, or Brave, 
   ```
   *(Accepts remote HTTPS; automatically handles SSE handshake and tool discovery)*
 * **Action:** Click **Continue**.
-* Claude establishes the secure handshake, discovers all 6 enterprise tools, and enables the connector across your conversations.
+* Claude establishes the secure handshake, discovers all 8 read-only tools (and 2 static resources), and enables the connector across your conversations.
 
 #### B. ChatGPT Web (`chatgpt.com/plugins` $\rightarrow$ "Add custom MCP server")
 * **Dialog Title:** `Add custom MCP server`
@@ -77,7 +77,7 @@ If you are using the web interfaces in Google Chrome, Microsoft Edge, or Brave, 
   *(Must start with `https://`)*
 * **Additional settings:** Click **Show more** $\rightarrow$ Verify Authentication is set to **None**.
 * **Action:** Click **Next**.
-* Gemini binds the 6 drought intelligence tools directly into your Gemini session.
+* Gemini binds the 8 read-only drought intelligence tools directly into your Gemini session.
 
 ---
 
@@ -85,8 +85,10 @@ If you are using the web interfaces in Google Chrome, Microsoft Edge, or Brave, 
 
 Because Claude Web, ChatGPT Web, and Gemini Web run in cloud data centers, they cannot reach `http://localhost:8000`. To test these exact three web modals on your local machine before pushing to Render:
 
-1. Start your local backend:
+1. Start your local backend in non-production mode with dev tunnels explicitly enabled (tunnels are **blocked in production**):
    ```powershell
+   $env:ENVIRONMENT="development"
+   $env:ALLOW_DEV_TUNNELS="true"
    python d:\PBL_selfmade\MahaRainRisk\backend\main.py
    ```
 2. In a second PowerShell window, launch a free, byte-safe HTTPS tunnel (preserves multi-byte UTF-8 Marathi Devanagari characters without framing corruption):
@@ -111,25 +113,26 @@ Because Claude Web, ChatGPT Web, and Gemini Web run in cloud data centers, they 
 
 ### 5. Desktop Clients & IDEs (Claude Desktop, Cursor & Windsurf)
 
-#### Connecting in Claude Desktop:
+#### Connecting in Claude Desktop (Remote Streamable HTTP):
 Add this entry to `%APPDATA%\Claude\claude_desktop_config.json`:
 ```json
 {
   "mcpServers": {
     "maharainrisk_cloud": {
-      "url": "https://rainrisk-vcra.onrender.com/mcp/sse"
+      "url": "https://rainrisk-vcra.onrender.com/mcp"
     }
   }
 }
 ```
+*(Legacy SSE clients can still use `https://rainrisk-vcra.onrender.com/mcp/sse`.)*
 
 #### Connecting in Cursor / Windsurf:
 1. Go to **Settings** $\rightarrow$ **Features** $\rightarrow$ **MCP** $\rightarrow$ **Add New Server**.
-2. Select **Type:** `SSE`.
-3. Enter **URL:** `https://rainrisk-vcra.onrender.com/mcp/sse`.
+2. Select **Type:** `Streamable HTTP` *(or `SSE` for legacy builds)*.
+3. Enter **URL:** `https://rainrisk-vcra.onrender.com/mcp` *(legacy SSE: `https://rainrisk-vcra.onrender.com/mcp/sse`)*.
 
 #### Connecting in LibreChat / Open-WebUI:
-Add the remote SSE URL directly into the MCP Plugin Settings.
+Add the remote Streamable HTTP URL (`https://rainrisk-vcra.onrender.com/mcp`) directly into the MCP Plugin Settings.
 
 ---
 
@@ -165,22 +168,28 @@ No AI software is required for agricultural stakeholders:
 
 ---
 
-## 🛠️ The 6 Available Agent Tools
+## 🛠️ The 8 Read-Only Agent Tools & 2 Resources
 
 | Tool Name | Parameters | Capabilities |
 |:---|:---|:---|
-| `get_taluka_risk` | `taluka: str`, `year: Optional[int]`, `month: Optional[int]` | Returns live diagnosis, 30-day forecaster, and 4 physical gauges (SPI-3, soil moisture %, dam storage %, dry spell days). |
-| `explain_drought_prediction` | `taluka: str`, `as_of_date: Optional[str]` | Returns TreeSHAP top 3 escalators, mitigating buffer, and plain Marathi/English narratives. |
-| `get_bilingual_advisory` | `taluka: str`, `language: str = "both"` | Prescriptive irrigation and crop practices from Maharashtra's 4 State Agricultural Universities. |
+| `get_taluka_risk` | `taluka: str`, `year: Optional[int]`, `month: Optional[int]` | Returns live or exact historical diagnosis (`2020–2026`), real `drought_probability` & `trend`, 30-day forecaster, and 4 physical gauges (SPI-3, soil moisture %, dam storage %, dry spell days). |
+| `explain_drought_prediction` | `taluka: str`, `as_of_date: Optional[str]` | Singleflight memoized TreeSHAP top 3 escalators, mitigating buffer, plain Marathi/English narratives, and truthful `meta.cache` (`"hit"`/`"miss"`). |
+| `get_bilingual_advisory` | `taluka: str`, `language: Literal["en", "mr", "both"] = "both"` | Prescriptive irrigation and crop practices from Maharashtra's 4 State Agricultural Universities. |
 | `get_state_drought_summary` | None | Macro distribution across 194 talukas, state averages, and top 5 critical hotspots. |
-| `get_adjacent_talukas` | `taluka: str`, `max_neighbors: int = 6` | Topological spatial neighbors, boundary distances (km), and regional drought corridor contagion check. |
-| `get_district_summary` | `district: str` | District-level rollup (taluka roster, average soil moisture, assigned reservoir storage %). |
+| `get_adjacent_talukas` | `taluka: str`, `max_neighbors: int = 6` (`1..12`) | Topological spatial neighbors, boundary distances (km), and regional drought corridor contagion check. |
+| `get_district_summary` | `district: str` | District-level rollup via unified LGD resolver covering all 36 districts (EN/MR/historic names), taluka roster, avg soil moisture, and assigned reservoir storage %. |
+| `compare_talukas` | `taluka_a: str`, `taluka_b: str` | Trimmed head-to-head comparison (risk tiers, 4 farmer gauges, deltas, more vulnerable taluka; omits verbose `chart_history`). |
+| `list_reservoirs` | `district: Optional[str] = None` | Sorted latest snapshot of 12 major dams, optionally filtered by district via LGD resolver. |
+
+**Static MCP Resources:**
+- `maharainrisk://talukas` — Compact LGD directory JSON of all 194 monitored talukas (EN/MR/district/zone/SAU).
+- `maharainrisk://status` — Combined verified model SHA-256 hashes, dataset coverage windows, row counts, and `source_mode`.
 
 ---
 
 ## 🔒 Production Security Guarantees
-- **UTF-8 Stream Enforcement:** Prevents Windows `cp1252` encoding crashes on Marathi Devanagari script (`\u0900-\u097F`).
-- **Stderr Logging Isolation:** Protects JSON-RPC 2.0 stdio pipes from unhandled print statements or library warnings.
-- **Lazy Service Singleton:** Exposes tool definitions in $< 30\text{ ms}$, eliminating client handshake timeouts.
-- **Context Guarding:** High-density 200–350 token JSON payloads prevent LLM context window flooding.
+- **OS-Level `stdio` Isolation:** Duplicates fd `1` and redirects stdout → stderr before importing ML/data libraries so Python/C/OpenMP output never corrupts JSON-RPC 2.0 framing.
+- **Fail-Closed Host & Exact-Origin CORS Gateway:** Outer ASGI middleware enforces exact Host allowlisting (`421` before `OPTIONS`/`GET`), exact-origin CORS (`MCP-Protocol-Version`, never `*`, no `*.pages.dev`/`*.vercel.app` wildcards), dev-tunnel blocking in production, and right-to-left trusted-proxy `X-Forwarded-For` peeling.
+- **Sanitized Errors & Audit Logging:** `MCPServer` middleware catches validation/domain/internal errors into MCP-native `isError=True` JSON payloads (zero raw `str(e)` leakage) and logs structured JSON audit events to `stderr`.
+- **Bounded Concurrency & Singleflight TreeSHAP:** `anyio.CapacityLimiter`, thread-safe `LazyServiceManager`, single-instance shared `master_df`/`diag_model`, and `MAX_UNCACHED_XAI_PER_MIN` protect Render's 512 MB / 0.1 vCPU free tier.
 

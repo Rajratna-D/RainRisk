@@ -325,11 +325,11 @@ class BackendDataService:
                 )
             row = hist_match.iloc[0]
             res = self.inference_engine.analyze_taluka(
-                t_name, year=y_int, month=m_int, allow_fallback=False
+                str(t_code), year=y_int, month=m_int, allow_fallback=False
             )
         else:
             row = latest_row
-            res = self.inference_engine.analyze_taluka(t_name, allow_fallback=allow_fallback)
+            res = self.inference_engine.analyze_taluka(str(t_code), allow_fallback=allow_fallback)
 
         meta = dict(res["meta"])
         meta["taluka_mr"] = str(row.get("taluka_name_mr", ""))

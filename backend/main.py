@@ -106,6 +106,16 @@ DEFAULT_MCP_RESOURCES = (
     "maharainrisk://status",
 )
 
+def _parse_port(port_str: str) -> Optional[int]:
+    """Parses an ASCII decimal TCP port in [1, 65535]; returns None on invalid input."""
+    if not port_str or len(port_str) > 5 or not port_str.isascii() or not port_str.isdigit():
+        return None
+    try:
+        port = int(port_str)
+    except ValueError:
+        return None
+    return port if 1 <= port <= 65535 else None
+
 def _extract_host_only(host_header: str) -> Optional[str]:
     """Extracts lowercase hostname without optional port; returns None if malformed."""
     if not host_header:
@@ -122,18 +132,12 @@ def _extract_host_only(host_header: str) -> Optional[str]:
         host = raw[1:end_bracket].lower()
         rest = raw[end_bracket + 1:]
         if rest:
-            if not rest.startswith(":") or not rest[1:].isdigit():
-                return None
-            port = int(rest[1:])
-            if port < 1 or port > 65535:
+            if not rest.startswith(":") or _parse_port(rest[1:]) is None:
                 return None
         return host or None
     if ":" in raw:
         parts = raw.rsplit(":", 1)
-        if ":" in parts[0] or not parts[1].isdigit():
-            return None
-        port = int(parts[1])
-        if port < 1 or port > 65535:
+        if ":" in parts[0] or _parse_port(parts[1]) is None:
             return None
         host = parts[0].lower()
     else:

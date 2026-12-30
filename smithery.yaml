@@ -1,31 +1,36 @@
 # Smithery.ai MCP Server Registry Manifest
-# Enables 1-Click Install for Claude Desktop, Cursor, Windsurf, and Agent Directories
+# Local mode: type=stdio (8 read-only tools + 2 resources over JSON-RPC stdio)
+# Hosted remote Streamable HTTP endpoint (no local install required):
+#   https://rainrisk-vcra.onrender.com/mcp
 # Specification: https://smithery.ai/docs/config
 
 startCommand:
   type: stdio
 
+description: >-
+  MahaRainRisk MCP server exposing 8 read-only agronomic drought intelligence tools
+  and 2 static resources across 194 Maharashtra talukas and 36 districts.
+  Runs locally via stdio below, or connect directly to the hosted Streamable HTTP
+  gateway at https://rainrisk-vcra.onrender.com/mcp (Auth: None).
+
 configSchema:
   type: object
-  properties:
-    remoteUrl:
-      type: string
-      title: "Remote Cloud SSE Endpoint"
-      description: "Hosted Server-Sent Events endpoint URL on Render"
-      default: "https://maharainrisk-api.onrender.com/mcp/sse"
+  properties: {}
 
 commandFunction: |-
   (config) => ({
     command: "python",
     args: [
       "-m",
-      "backend.mcp_server"
+      "backend.mcp_server",
+      "--transport",
+      "stdio"
     ],
     env: {
-      PYTHONIOENCODING: "utf-8"
+      PYTHONIOENCODING: "utf-8",
+      MCP_STDIO_MODE: "1"
     }
   })
 
-exampleConfig:
-  remoteUrl: "https://maharainrisk-api.onrender.com/mcp/sse"
+exampleConfig: {}
 
