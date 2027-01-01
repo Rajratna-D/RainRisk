@@ -187,7 +187,7 @@ Sanitized error codes returned with `is_error=True`:
 ## 8. Verification & Live Production Probes
 
 ### Automated Tests
-- **376/376 pytest passing** across security, MCP, gateway, XAI, cache, ML, Render, frontend, and API suites, including [test_mcp_security_and_hardening.py](file:///d:/PBL_selfmade/MahaRainRisk/tests/test_mcp_security_and_hardening.py) (bounded OS-level `stdio` pure JSON-RPC 2.0 smoke testing, duplicate-LGD check, ASCII/length port parsing, XAI limiter restoration) and [test_full_contracts_and_invariants.py](file:///d:/PBL_selfmade/MahaRainRisk/tests/test_full_contracts_and_invariants.py) (full 194-taluka & 36-district invariants, `compare_talukas` delta math, `list_reservoirs(district=...)`, both MCP resources, 22 host/port boundary cases, `>1 MB` POST rejection, and concurrent `CapacityLimiter` stress).
+- **376/376 pytest passing** across security, MCP, gateway, XAI, cache, ML, Render, frontend, and API suites, including [test_mcp_security_and_hardening.py](file:///d:/PBL_selfmade/MahaRainRisk/tests/test_mcp_security_and_hardening.py) (bounded OS-level `stdio` pure JSON-RPC 2.0 smoke testing, duplicate-LGD check, ASCII/length port parsing, XAI limiter restoration) and [test_full_contracts_and_invariants.py](tests/test_full_contracts_and_invariants.py) (full 194-taluka & 36-district invariants, `compare_talukas` delta math, `list_reservoirs(district=...)`, both MCP resources, 22 host/port boundary cases, `>1 MB` POST rejection, and concurrent `CapacityLimiter` stress).
 
 ### Live Probes (`https://rainrisk-vcra.onrender.com/mcp`)
 | Probe | Status | Verified Output |
