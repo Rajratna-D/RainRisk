@@ -31,6 +31,12 @@ ALL_TALUKA_CODES = sorted(int(c) for c in _LGD_DF["taluka_lgd_code"].unique().to
 ALL_DISTRICT_NAMES = sorted(str(d) for d in _LGD_DF["district_name"].unique().tolist())
 
 VALID_SAUS = {"MPKV Rahuri", "VNMKV Parbhani", "PDKV Akola", "BSKKV Dapoli"}
+VALID_SAU_FULL_NAMES = {
+    "Vasantrao Naik Marathwada Krishi Vidyapeeth, Parbhani",
+    "Mahatma Phule Krishi Vidyapeeth, Rahuri",
+    "Dr. Panjabrao Deshmukh Krishi Vidyapeeth, Akola",
+    "Dr. Balasaheb Sawant Konkan Krishi Vidyapeeth, Dapoli",
+}
 VALID_RISK_LABELS = {"Safe", "Watch", "Alert", "Severe", "Extreme"}
 VALID_TRENDS = {"Worsening", "Improving", "Stable"}
 
@@ -84,8 +90,9 @@ def test_01_all_194_talukas_full_output_invariants(lgd_code: int):
     assert 0.0 <= float(cards["dam_storage"]["value_pct"]) <= 100.0
     assert int(cards["dry_gap"]["value_days"]) >= 0
 
-    sau = detail["advisory"]["university_anchor"]["university_name_en"]
-    assert any(code in sau or code.split()[0] in sau for code in VALID_SAUS) or sau
+    anchor = detail["advisory"]["university_anchor"]
+    assert anchor["university_key"] in VALID_SAUS
+    assert anchor["university_name_en"] in VALID_SAU_FULL_NAMES
 
 
 def test_01b_probabilities_vary_across_talukas():
@@ -153,6 +160,7 @@ def test_02_compare_talukas_and_list_reservoirs_and_resources():
         filt_data = _extract_mcp_payload(res_filt)
         assert filt_data["status"] == "SUCCESS"
         assert filt_data["count"] >= 1
+        assert filt_data["count"] == len(filt_data["reservoirs"])
         assert all(r["district"] == "Chhatrapati Sambhajinagar" for r in filt_data["reservoirs"])
         assert filt_data["meta"]["is_latest_calibrated"] is False
 
