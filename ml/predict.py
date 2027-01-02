@@ -88,6 +88,8 @@ class MahaRainRiskInference:
             diag_path, "EXPECTED_HASH_DROUGHT_MODEL", return_hash=True
         )
         self.diag_model = self.diag_artifact["model"]
+        if hasattr(self.diag_model, "n_jobs"):
+            self.diag_model.n_jobs = 1
 
         # Load Mode 2: Forecaster Model with integrity verification
         fore_path = os.path.join(ML_DIR, "drought_forecaster.joblib")
@@ -97,6 +99,8 @@ class MahaRainRiskInference:
             fore_path, "EXPECTED_HASH_FORECASTER", return_hash=True
         )
         self.fore_model = self.fore_artifact["model"]
+        if hasattr(self.fore_model, "n_jobs"):
+            self.fore_model.n_jobs = 1
 
         self.model_hashes: Dict[str, str] = {
             "diagnostic": diag_hash,
@@ -224,11 +228,17 @@ class MahaRainRiskInference:
         # 1. Prepare Features for Model 1 (Diagnostic - 19 features)
         diag_features = self.diag_artifact["feature_names"]
         diag_medians = self.diag_artifact.get("feature_medians", {})
-        X_diag_vals = [row.get(f, diag_medians.get(f, 0.0)) for f in diag_features]
-        X_diag = pd.DataFrame([X_diag_vals], columns=diag_features).fillna(0.0)
+        X_diag_vals = [
+            0.0 if (v := row.get(f, diag_medians.get(f, 0.0))) is None or pd.isna(v) else float(v)
+            for f in diag_features
+        ]
+        X_diag = np.asarray([X_diag_vals], dtype=np.float64)
 
         # Single predict_proba call gives both probability and calibrated prediction (ML-01)
-        diag_proba = self.diag_model.predict_proba(X_diag)[0]
+        import warnings
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="X does not have valid feature names", category=UserWarning)
+            diag_proba = self.diag_model.predict_proba(X_diag)[0]
         if len(diag_proba) >= 5 and diag_proba[4] >= 0.20:
             diag_pred = 4
         elif len(diag_proba) >= 4 and diag_proba[3] >= 0.35:
@@ -281,8 +291,10 @@ class MahaRainRiskInference:
                 v = fore_medians.get(f, 0.0)
             X_fore_vals.append(v if not pd.isna(v) else fore_medians.get(f, 0.0))
 
-        X_fore = pd.DataFrame([X_fore_vals], columns=fore_features).fillna(0.0)
-        fore_proba = self.fore_model.predict_proba(X_fore)[0]
+        X_fore = np.asarray([[0.0 if v is None or pd.isna(v) else float(v) for v in X_fore_vals]], dtype=np.float64)
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="X does not have valid feature names", category=UserWarning)
+            fore_proba = self.fore_model.predict_proba(X_fore)[0]
 
         # ML-01: Cost-sensitive decision policy to prevent catastrophic recall collapse on severe/extreme droughts
         if len(fore_proba) >= 5 and fore_proba[4] >= 0.15:

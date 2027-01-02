@@ -19,7 +19,6 @@ from typing import Dict, Any, List, Optional, Tuple, Union
 import cachetools
 import pandas as pd
 import numpy as np
-import httpx
 
 logger = logging.getLogger("maharainrisk.services")
 
@@ -213,7 +212,10 @@ class BackendDataService:
         imd_monthly_path = os.path.join(PROCESSED_DIR, "real_imd_taluka_monthly_2014_2023.parquet")
         self._imd_chart_cache: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
         if os.path.exists(imd_monthly_path):
-            df_imd = pd.read_parquet(imd_monthly_path)
+            df_imd = pd.read_parquet(
+                imd_monthly_path,
+                columns=["taluka_lgd_code", "year", "month", "imd_monthly_rainfall_mm"],
+            )
             df_imd_monsoon = df_imd[(df_imd["year"] >= 2018) & (df_imd["month"].isin([6, 7, 8, 9]))]
             grouped = df_imd_monsoon.groupby(["taluka_lgd_code", "year"])["imd_monthly_rainfall_mm"].sum().reset_index()
             for _, r in grouped.iterrows():
@@ -1014,6 +1016,7 @@ class BackendDataService:
 
         fetched_weather = False
         try:
+            import httpx
             url = f"https://api.open-meteo.com/v1/forecast?latitude={lat:.4f}&longitude={lon:.4f}&daily=weathercode,temperature_2m_max,temperature_2m_min,precipitation_sum,precipitation_probability_max,windspeed_10m_max&timezone=Asia%2FKolkata&forecast_days=7"
             resp = httpx.get(url, timeout=3.5, headers={"User-Agent": "MahaRainRisk-Agri/2.0"})
             if resp.status_code == 200:
