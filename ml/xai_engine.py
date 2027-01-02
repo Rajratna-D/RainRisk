@@ -12,7 +12,6 @@ import threading
 from typing import Dict, Any, List, Optional
 import numpy as np
 import pandas as pd
-import shap
 
 logger = logging.getLogger("MahaRainRisk-XAI")
 
@@ -193,6 +192,7 @@ class MahaRainRiskXAI:
         # Initialize and pre-compile TreeExplainer once into RAM
         logger.info("[*] Initializing TreeSHAP Explainer C++ decision graph...")
         t0 = time.perf_counter()
+        import shap
         self.explainer = shap.TreeExplainer(self.model)
         init_ms = (time.perf_counter() - t0) * 1000.0
         logger.info("[OK] TreeSHAP Explainer initialized in memory in %.2f ms.", init_ms)
